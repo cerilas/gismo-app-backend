@@ -479,7 +479,7 @@ router.post('/register', async (req, res) => {
     );
 
     const token = signToken({ id: savedUser.id, email: savedUser.email });
-    recordPassiveAppActivity(savedUser.id, extractClientIp(req));
+    recordPassiveAppActivity(savedUser.id, extractClientIp(req), { isNewSignup: true });
     console.log(`[Auth] User registered & verified in DB: ${savedUser.id} (${cleanEmail} / 0${digits})`);
 
     return res.status(201).json({
@@ -713,6 +713,7 @@ router.post('/google', async (req, res) => {
 
     // 3. Merge if both exist as separate rows, otherwise pick whichever exists
     let user = await mergeUserAccounts(userByEmail, userByGoogle);
+    const isNewGoogleUser = !user;
 
     if (user) {
       const existingLegacyApple =
@@ -761,7 +762,7 @@ router.post('/google', async (req, res) => {
     }
 
     const token = signToken({ id: user.id, email: user.email });
-    recordPassiveAppActivity(user.id, extractClientIp(req));
+    recordPassiveAppActivity(user.id, extractClientIp(req), { isNewSignup: isNewGoogleUser });
     return res.json({
       success: true,
       token,
@@ -843,6 +844,7 @@ router.post('/apple', async (req, res) => {
 
     // 3. Merge if both exist as separate rows, otherwise pick whichever exists
     let user = await mergeUserAccounts(userByEmail, userByApple);
+    const isNewAppleUser = !user;
 
     if (user) {
       const updated = await pool.query(
@@ -878,7 +880,7 @@ router.post('/apple', async (req, res) => {
     }
 
     const token = signToken({ id: user.id, email: user.email });
-    recordPassiveAppActivity(user.id, extractClientIp(req));
+    recordPassiveAppActivity(user.id, extractClientIp(req), { isNewSignup: isNewAppleUser });
     return res.json({
       success: true,
       token,

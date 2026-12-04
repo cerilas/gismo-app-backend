@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const pool = require('../db/pool');
 const { sendCommand } = require('../ws/hub');
-const { extractClientIp, associateRobotWithClientIp } = require('../services/telemetry');
+const { extractClientIp, resolveUserIdFromRequest, associateRobotWithClientIp } = require('../services/telemetry');
 
 // Valid command characters
 const VALID_COMMANDS = new Set(['F', 'B', 'L', 'R', 'S']);
@@ -26,7 +26,8 @@ router.post('/', async (req, res) => {
   }
 
   try {
-    const data = await sendCommand(robot_id, command, duration_ms);
+    const clientUserId = await resolveUserIdFromRequest(req);
+    const data = await sendCommand(robot_id, command, duration_ms, clientUserId);
     associateRobotWithClientIp(robot_id, extractClientIp(req));
     res.status(201).json({ success: true, data });
   } catch (err) {

@@ -3,6 +3,8 @@ const pool = require('../db/pool');
 const {
   extractClientIp,
   normalizeIp,
+  registerUserActivityListener,
+  resolveUserIdByIp,
   recordPassiveAppCloseByIp,
   ensureDefaultRobotForUser,
   associateRobotWithClientIp,
@@ -11,6 +13,7 @@ const {
 const VALID_COMMANDS = new Set(['F', 'B', 'L', 'R', 'S', 'A']);
 const appClients = new Set();
 const robotClients = new Map();
+const robotOwners = new Map();
 const robotLastSeenAt = new Map();
 const robotBattery = new Map();
 const robotStopTimers = new Map();
@@ -34,10 +37,37 @@ function safeSend(ws, message) {
   return true;
 }
 
-function broadcastToApps(message) {
+function broadcastToRobotOwner(ownerUserId, message) {
+  if (!ownerUserId) return;
   for (const client of appClients) {
-    safeSend(client, message);
+    if (client.userId === ownerUserId) {
+      safeSend(client, message);
+    }
   }
+}
+
+function setCachedRobotOwner(robotId, ownerUserId) {
+  const normalizedRobotId = normalizeRobotId(robotId);
+  if (!normalizedRobotId) return;
+  if (ownerUserId) {
+    robotOwners.set(normalizedRobotId, ownerUserId);
+  }
+}
+
+async function resolveClientUserId(ws) {
+  if (ws.userId) return ws.userId;
+  if (ws.userIdPromise) {
+    const resolved = await ws.userIdPromise;
+    if (resolved) {
+      ws.userId = resolved;
+      return resolved;
+    }
+  }
+  const fresh = await resolveUserIdByIp(ws.clientIp);
+  if (fresh) {
+    ws.userId = fresh;
+  }
+  return ws.userId || null;
 }
 
 function normalizeRobot(row) {
@@ -84,30 +114,36 @@ function touchRobot(robotId) {
   robotLastSeenAt.set(normalizedRobotId, Date.now());
 }
 
-async function fetchRobots() {
+async function fetchRobotsForUser(userId) {
+  if (!userId) return [];
   const { rows } = await pool.query(
-    `SELECT id, name, last_ip, is_online, battery_percent, battery_voltage, last_seen, created_at
+    `SELECT id, name, last_ip, is_online, battery_percent, battery_voltage, last_seen, created_at, owner_user_id
      FROM robots
-     ORDER BY created_at DESC`
+     WHERE owner_user_id = $1
+     ORDER BY created_at DESC`,
+    [userId]
   );
+  rows.forEach((r) => setCachedRobotOwner(r.id, r.owner_user_id));
   return rows.map(normalizeRobot);
 }
 
-async function fetchRobot(robotId) {
+async function fetchRobotWithOwner(robotId) {
   const normalizedRobotId = normalizeRobotId(robotId);
   const { rows } = await pool.query(
-    `SELECT id, name, last_ip, is_online, battery_percent, battery_voltage, last_seen, created_at
+    `SELECT id, name, last_ip, is_online, battery_percent, battery_voltage, last_seen, created_at, owner_user_id
      FROM robots
      WHERE id = $1`,
     [normalizedRobotId]
   );
-  return rows[0] ? normalizeRobot(rows[0]) : null;
+  if (!rows[0]) return null;
+  setCachedRobotOwner(rows[0].id, rows[0].owner_user_id);
+  return { robot: normalizeRobot(rows[0]), ownerUserId: rows[0].owner_user_id || null };
 }
 
 async function broadcastRobot(robotId) {
-  const robot = await fetchRobot(robotId);
-  if (!robot) return;
-  broadcastToApps({ type: 'robot_update', robot });
+  const result = await fetchRobotWithOwner(robotId);
+  if (!result || !result.ownerUserId) return;
+  broadcastToRobotOwner(result.ownerUserId, { type: 'robot_update', robot: result.robot });
 }
 
 async function markRobotOnline(robotId, isOnline, lastIp = null, batteryPercent = null, batteryVoltage = null) {
@@ -126,7 +162,14 @@ async function markRobotOnline(robotId, isOnline, lastIp = null, batteryPercent 
          owner_user_id,
          CASE
            WHEN $3 IS NOT NULL AND $3 <> '127.0.0.1'
-           THEN (SELECT id FROM users WHERE last_app_ip = $3 ORDER BY last_app_open_at DESC NULLS LAST LIMIT 1)
+           THEN (
+             SELECT u.id
+             FROM users u
+             WHERE u.last_app_ip = $3
+               AND u.created_at <= robots.created_at + INTERVAL '2 minutes'
+             ORDER BY u.last_app_open_at DESC NULLS LAST, u.last_login_at DESC NULLS LAST
+             LIMIT 1
+           )
            ELSE NULL
          END
        ),
@@ -134,7 +177,14 @@ async function markRobotOnline(robotId, isOnline, lastIp = null, batteryPercent 
          paired_at,
          CASE
            WHEN owner_user_id IS NOT NULL
-             OR ($3 IS NOT NULL AND $3 <> '127.0.0.1' AND EXISTS (SELECT 1 FROM users WHERE last_app_ip = $3))
+             OR (
+               $3 IS NOT NULL AND $3 <> '127.0.0.1'
+               AND EXISTS (
+                 SELECT 1 FROM users u
+                 WHERE u.last_app_ip = $3
+                   AND u.created_at <= robots.created_at + INTERVAL '2 minutes'
+               )
+             )
            THEN NOW()
            ELSE NULL
          END
@@ -145,15 +195,20 @@ async function markRobotOnline(robotId, isOnline, lastIp = null, batteryPercent 
   );
 
   if (rows[0]) {
+    setCachedRobotOwner(rows[0].id, rows[0].owner_user_id);
     if (rows[0].owner_user_id) {
       ensureDefaultRobotForUser(rows[0].owner_user_id, rows[0].id);
+      broadcastToRobotOwner(rows[0].owner_user_id, { type: 'robot_update', robot: normalizeRobot(rows[0]) });
     }
-    broadcastToApps({ type: 'robot_update', robot: normalizeRobot(rows[0]) });
   }
 }
 
-async function sendCommand(robotId, command, durationMs = null) {
+async function sendCommand(robotId, command, durationMs = null, clientUserId = null) {
   const normalizedRobotId = normalizeRobotId(robotId);
+  const knownOwnerId = robotOwners.get(normalizedRobotId);
+  if (knownOwnerId && knownOwnerId !== clientUserId) {
+    throw new Error('Unauthorized robot access');
+  }
   const rawStr = String(command || '').trim().toUpperCase();
   const parts = rawStr.split(/[,:]/);
   const normalizedCommand = parts[0] ? parts[0].trim() : '';
@@ -271,53 +326,94 @@ function logCommandAsync(robotId, command) {
   });
 }
 
-async function registerRobot(name, id = null, clientIp = null) {
+async function registerRobot(name, id = null, clientIp = null, clientUserId = null) {
   if (!name || typeof name !== 'string' || name.trim().length === 0) {
     throw new Error('name is required');
   }
 
   const normalizedRobotId = normalizeRobotId(id);
-  const { rows } = id
+  const effectiveUserId = clientUserId || (clientIp ? await resolveUserIdByIp(clientIp) : null);
+
+  if (normalizedRobotId) {
+    const existing = await pool.query(
+      'SELECT owner_user_id FROM robots WHERE id = $1 LIMIT 1',
+      [normalizedRobotId]
+    );
+    const existingOwner = existing.rows[0]?.owner_user_id || null;
+    if (existingOwner && existingOwner !== effectiveUserId) {
+      throw new Error('Unauthorized robot access');
+    }
+  }
+
+  const { rows } = normalizedRobotId
     ? await pool.query(
-        `INSERT INTO robots (id, name)
-         VALUES ($1, $2)
-         ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name
-         RETURNING id, name, last_ip, is_online, battery_percent, battery_voltage, last_seen, created_at`,
-        [normalizedRobotId, name.trim()]
+        `INSERT INTO robots (id, name, owner_user_id, paired_at)
+         VALUES ($1, $2, $3, CASE WHEN $3 IS NOT NULL THEN NOW() ELSE NULL END)
+         ON CONFLICT (id) DO UPDATE SET
+           name = EXCLUDED.name,
+           owner_user_id = COALESCE(robots.owner_user_id, EXCLUDED.owner_user_id),
+           paired_at = COALESCE(robots.paired_at, EXCLUDED.paired_at)
+         RETURNING id, name, last_ip, is_online, battery_percent, battery_voltage, last_seen, created_at, owner_user_id`,
+        [normalizedRobotId, name.trim(), effectiveUserId]
       )
     : await pool.query(
-        `INSERT INTO robots (name)
-         VALUES ($1)
-         RETURNING id, name, last_ip, is_online, battery_percent, battery_voltage, last_seen, created_at`,
-        [name.trim()]
+        `INSERT INTO robots (name, owner_user_id, paired_at)
+         VALUES ($1, $2, CASE WHEN $2 IS NOT NULL THEN NOW() ELSE NULL END)
+         RETURNING id, name, last_ip, is_online, battery_percent, battery_voltage, last_seen, created_at, owner_user_id`,
+        [name.trim(), effectiveUserId]
       );
 
-  const robot = normalizeRobot(rows[0]);
-  if (clientIp) {
-    await associateRobotWithClientIp(robot.id, clientIp);
+  const row = rows[0];
+  setCachedRobotOwner(row.id, row.owner_user_id);
+  if (row.owner_user_id) {
+    await ensureDefaultRobotForUser(row.owner_user_id, row.id);
+  } else if (clientIp) {
+    await associateRobotWithClientIp(row.id, clientIp);
   }
-  broadcastToApps({ type: 'robot_upserted', robot });
+
+  const robot = normalizeRobot(row);
+  if (row.owner_user_id) {
+    broadcastToRobotOwner(row.owner_user_id, { type: 'robot_upserted', robot });
+  }
   return robot;
 }
 
-async function deleteRobot(robotId) {
+async function deleteRobot(robotId, clientUserId = null) {
   const normalizedRobotId = normalizeRobotId(robotId);
-  const { rowCount } = await pool.query(
-    'DELETE FROM robots WHERE id = $1',
+  const existing = await pool.query(
+    'SELECT id, owner_user_id FROM robots WHERE id = $1 LIMIT 1',
     [normalizedRobotId]
   );
-
-  if (rowCount === 0) {
+  if (!existing.rows.length) {
     throw new Error('Robot not found');
+  }
+  const ownerUserId = existing.rows[0].owner_user_id || null;
+  if (ownerUserId && ownerUserId !== clientUserId) {
+    throw new Error('Unauthorized robot access');
+  }
+
+  await pool.query('DELETE FROM robots WHERE id = $1', [normalizedRobotId]);
+  if (ownerUserId) {
+    await pool.query(
+      `UPDATE users
+       SET default_robot_id = (
+         SELECT id FROM robots WHERE owner_user_id = $1 ORDER BY COALESCE(paired_at, first_online_at, created_at) ASC LIMIT 1
+       )
+       WHERE id = $1 AND default_robot_id = $2`,
+      [ownerUserId, normalizedRobotId]
+    );
   }
 
   robotBattery.delete(normalizedRobotId);
+  robotOwners.delete(normalizedRobotId);
   const robotSocket = robotClients.get(normalizedRobotId);
   if (robotSocket) {
     robotSocket.close(1000, 'robot deleted');
   }
 
-  broadcastToApps({ type: 'robot_deleted', robot_id: normalizedRobotId });
+  if (ownerUserId) {
+    broadcastToRobotOwner(ownerUserId, { type: 'robot_deleted', robot_id: normalizedRobotId });
+  }
 }
 
 function parseMessage(raw) {
@@ -335,6 +431,23 @@ function authenticate(req, url) {
 
 function attachWebSocketServer(server) {
   const wss = new WebSocketServer({ server, path: '/ws' });
+  registerUserActivityListener(async ({ userId, cleanIp }) => {
+    if (!userId || !cleanIp) return;
+    const targets = [];
+    for (const client of appClients) {
+      if (client.clientIp === cleanIp && !client.userId) {
+        client.userId = userId;
+        targets.push(client);
+      }
+    }
+    if (!targets.length) return;
+    const owned = await fetchRobotsForUser(userId).catch(() => []);
+    for (const client of targets) {
+      for (const robot of owned) {
+        safeSend(client, { type: 'robot_upserted', robot });
+      }
+    }
+  });
   const heartbeatInterval = setInterval(() => {
     for (const client of wss.clients) {
       if (client.isAlive === false) {
@@ -409,6 +522,14 @@ function attachWebSocketServer(server) {
       });
     } else {
       const connectedAt = Date.now();
+      ws.clientIp = wsClientIp;
+      ws.userId = null;
+      ws.userIdPromise = resolveUserIdByIp(wsClientIp)
+        .then((uid) => {
+          if (uid && !ws.userId) ws.userId = uid;
+          return ws.userId;
+        })
+        .catch(() => null);
       appClients.add(ws);
       safeSend(ws, { type: 'connected', role: 'app' });
 
@@ -427,24 +548,28 @@ function attachWebSocketServer(server) {
 
         switch (message.type) {
         case 'list_robots': {
-          const robots = await fetchRobots();
+          const clientUserId = await resolveClientUserId(ws);
+          const robots = await fetchRobotsForUser(clientUserId);
           safeSend(ws, { type: 'robots', request_id: message.request_id, robots });
           break;
         }
         case 'register_robot': {
-          const robot = await registerRobot(message.name, message.id, wsClientIp);
+          const clientUserId = await resolveClientUserId(ws);
+          const robot = await registerRobot(message.name, message.id, wsClientIp, clientUserId);
           safeSend(ws, { type: 'robot_registered', request_id: message.request_id, robot });
           break;
         }
         case 'delete_robot': {
+          const clientUserId = await resolveClientUserId(ws);
           const deletedRobotId = normalizeRobotId(message.robot_id);
-          await deleteRobot(deletedRobotId);
+          await deleteRobot(deletedRobotId, clientUserId);
           safeSend(ws, { type: 'robot_deleted_ack', request_id: message.request_id, robot_id: deletedRobotId });
           break;
         }
         case 'command': {
+          const clientUserId = ws.userId || null;
           console.log(`Command request from app: robot=${message.robot_id} command=${message.command} duration_ms=${message.duration_ms ?? 'none'}`);
-          const command = await sendCommand(message.robot_id, message.command, message.duration_ms);
+          const command = await sendCommand(message.robot_id, message.command, message.duration_ms, clientUserId);
           if (wsClientIp) {
             associateRobotWithClientIp(message.robot_id, wsClientIp);
           }
@@ -577,4 +702,8 @@ module.exports = {
   attachWebSocketServer,
   broadcastRobot,
   sendCommand,
+  fetchRobotsForUser,
+  registerRobot,
+  deleteRobot,
+  markRobotOnline,
 };

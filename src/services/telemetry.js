@@ -1,4 +1,40 @@
+const crypto = require('crypto');
 const pool = require('../db/pool');
+
+const JWT_SECRET = process.env.JWT_SECRET || 'gismo_cerilas_jwt_secret_2026';
+const activityListeners = new Set();
+
+function registerUserActivityListener(fn) {
+  if (typeof fn === 'function') {
+    activityListeners.add(fn);
+  }
+}
+
+function verifyBearerUserId(req) {
+  const header = req?.headers?.authorization || '';
+  if (!header.startsWith('Bearer ')) return null;
+  const token = header.slice(7).trim();
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const [encodedHeader, encodedBody, signature] = parts;
+    const expectedSig = crypto
+      .createHmac('sha256', JWT_SECRET)
+      .update(`${encodedHeader}.${encodedBody}`)
+      .digest('base64')
+      .replace(/=/g, '')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_');
+    if (signature !== expectedSig) return null;
+    const payload = JSON.parse(
+      Buffer.from(encodedBody.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8')
+    );
+    if (payload.exp && Math.floor(Date.now() / 1000) > payload.exp) return null;
+    return payload.id || null;
+  } catch {
+    return null;
+  }
+}
 
 function normalizeIp(raw) {
   if (!raw || typeof raw !== 'string') return null;
@@ -23,7 +59,31 @@ function extractClientIp(req) {
   );
 }
 
-async function recordPassiveAppActivity(userId, clientIp = null) {
+async function resolveUserIdByIp(clientIp) {
+  const cleanIp = normalizeIp(clientIp);
+  if (!cleanIp || cleanIp === '127.0.0.1') return null;
+  try {
+    const { rows } = await pool.query(
+      `SELECT id
+       FROM users
+       WHERE last_app_ip = $1
+       ORDER BY COALESCE(last_app_open_at, last_login_at, created_at) DESC
+       LIMIT 1`,
+      [cleanIp]
+    );
+    return rows[0]?.id || null;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveUserIdFromRequest(req) {
+  const jwtUserId = verifyBearerUserId(req);
+  if (jwtUserId) return jwtUserId;
+  return resolveUserIdByIp(extractClientIp(req));
+}
+
+async function recordPassiveAppActivity(userId, clientIp = null, { isNewSignup = false } = {}) {
   if (!userId) return;
   try {
     const cleanIp = normalizeIp(clientIp);
@@ -54,15 +114,16 @@ async function recordPassiveAppActivity(userId, clientIp = null) {
       );
     }
 
-    // Passively associate any unowned robot sharing the exact same client IP
-    if (cleanIp && cleanIp !== '127.0.0.1') {
+    // Never allow a brand-new signup on shared Wi-Fi to silently claim older unowned robots.
+    if (!isNewSignup && cleanIp && cleanIp !== '127.0.0.1') {
       await pool.query(
         `UPDATE robots
          SET
            owner_user_id = $1,
            paired_at = COALESCE(paired_at, NOW())
          WHERE owner_user_id IS NULL
-           AND last_ip = $2`,
+           AND last_ip = $2
+           AND created_at >= (SELECT created_at - INTERVAL '2 minutes' FROM users WHERE id = $1)`,
         [userId, cleanIp]
       );
     }
@@ -82,6 +143,10 @@ async function recordPassiveAppActivity(userId, clientIp = null) {
          AND u.default_robot_id IS NULL`,
       [userId]
     );
+
+    for (const listener of activityListeners) {
+      Promise.resolve(listener({ userId, cleanIp, isNewSignup })).catch(() => {});
+    }
   } catch (err) {
     console.warn('[Telemetry] passive open update skipped:', err.message);
   }
@@ -191,6 +256,9 @@ async function recordPassiveAppCloseByIp(clientIp, durationSec) {
 module.exports = {
   normalizeIp,
   extractClientIp,
+  registerUserActivityListener,
+  resolveUserIdByIp,
+  resolveUserIdFromRequest,
   recordPassiveAppActivity,
   recordPassiveAppCloseByIp,
   ensureDefaultRobotForUser,
