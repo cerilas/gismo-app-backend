@@ -152,20 +152,20 @@ async function markRobotOnline(robotId, isOnline, lastIp = null, batteryPercent 
   const { rows } = await pool.query(
     `UPDATE robots
      SET
-       is_online = $2,
-       last_ip = COALESCE($3, last_ip),
-       battery_percent = COALESCE($4, battery_percent),
-       battery_voltage = COALESCE($5, battery_voltage),
+       is_online = $2::boolean,
+       last_ip = COALESCE($3::text, last_ip),
+       battery_percent = COALESCE($4::integer, battery_percent),
+       battery_voltage = COALESCE($5::real, battery_voltage),
        last_seen = NOW(),
-       first_online_at = CASE WHEN $2 = TRUE THEN COALESCE(first_online_at, NOW()) ELSE first_online_at END,
+       first_online_at = CASE WHEN $2::boolean = TRUE THEN COALESCE(first_online_at, NOW()) ELSE first_online_at END,
        owner_user_id = COALESCE(
          owner_user_id,
          CASE
-           WHEN $3 IS NOT NULL AND $3 <> '127.0.0.1'
+           WHEN $3::text IS NOT NULL AND $3::text <> '127.0.0.1'
            THEN (
              SELECT u.id
              FROM users u
-             WHERE u.last_app_ip = $3
+             WHERE u.last_app_ip = $3::text
                AND u.created_at <= robots.created_at + INTERVAL '2 minutes'
              ORDER BY u.last_app_open_at DESC NULLS LAST, u.last_login_at DESC NULLS LAST
              LIMIT 1
@@ -178,10 +178,10 @@ async function markRobotOnline(robotId, isOnline, lastIp = null, batteryPercent 
          CASE
            WHEN owner_user_id IS NOT NULL
              OR (
-               $3 IS NOT NULL AND $3 <> '127.0.0.1'
+               $3::text IS NOT NULL AND $3::text <> '127.0.0.1'
                AND EXISTS (
                  SELECT 1 FROM users u
-                 WHERE u.last_app_ip = $3
+                 WHERE u.last_app_ip = $3::text
                    AND u.created_at <= robots.created_at + INTERVAL '2 minutes'
                )
              )
@@ -189,9 +189,9 @@ async function markRobotOnline(robotId, isOnline, lastIp = null, batteryPercent 
            ELSE NULL
          END
        )
-     WHERE id = $1
+     WHERE id = $1::uuid
      RETURNING id, name, last_ip, is_online, battery_percent, battery_voltage, last_seen, created_at, owner_user_id`,
-    [normalizedRobotId, isOnline, cleanIp, batteryPercent, batteryVoltage]
+    [normalizedRobotId, Boolean(isOnline), cleanIp, batteryPercent, batteryVoltage]
   );
 
   if (rows[0]) {
@@ -345,22 +345,32 @@ async function registerRobot(name, id = null, clientIp = null, clientUserId = nu
     }
   }
 
+  const pairedAt = effectiveUserId ? new Date() : null;
+  const onlineNow = normalizedRobotId ? isRobotOnline(normalizedRobotId) : false;
+  const onlineTimestamp = onlineNow ? new Date() : null;
+  const robotSocket = normalizedRobotId ? robotClients.get(normalizedRobotId) : null;
+  const robotIp = normalizeIp(robotSocket?.clientIp || null);
+
   const { rows } = normalizedRobotId
     ? await pool.query(
-        `INSERT INTO robots (id, name, owner_user_id, paired_at)
-         VALUES ($1, $2, $3, CASE WHEN $3 IS NOT NULL THEN NOW() ELSE NULL END)
+        `INSERT INTO robots (id, name, owner_user_id, paired_at, is_online, first_online_at, last_seen, last_ip)
+         VALUES ($1::uuid, $2::text, $3::uuid, $4::timestamptz, $5::boolean, $6::timestamptz, $6::timestamptz, $7::text)
          ON CONFLICT (id) DO UPDATE SET
            name = EXCLUDED.name,
            owner_user_id = COALESCE(robots.owner_user_id, EXCLUDED.owner_user_id),
-           paired_at = COALESCE(robots.paired_at, EXCLUDED.paired_at)
+           paired_at = COALESCE(robots.paired_at, EXCLUDED.paired_at),
+           is_online = COALESCE(robots.is_online, FALSE) OR EXCLUDED.is_online,
+           first_online_at = COALESCE(robots.first_online_at, EXCLUDED.first_online_at),
+           last_seen = COALESCE(EXCLUDED.last_seen, robots.last_seen),
+           last_ip = COALESCE(EXCLUDED.last_ip, robots.last_ip)
          RETURNING id, name, last_ip, is_online, battery_percent, battery_voltage, last_seen, created_at, owner_user_id`,
-        [normalizedRobotId, name.trim(), effectiveUserId]
+        [normalizedRobotId, name.trim(), effectiveUserId, pairedAt, onlineNow, onlineTimestamp, robotIp]
       )
     : await pool.query(
         `INSERT INTO robots (name, owner_user_id, paired_at)
-         VALUES ($1, $2, CASE WHEN $2 IS NOT NULL THEN NOW() ELSE NULL END)
+         VALUES ($1::text, $2::uuid, $3::timestamptz)
          RETURNING id, name, last_ip, is_online, battery_percent, battery_voltage, last_seen, created_at, owner_user_id`,
-        [name.trim(), effectiveUserId]
+        [name.trim(), effectiveUserId, pairedAt]
       );
 
   const row = rows[0];
@@ -504,6 +514,7 @@ function attachWebSocketServer(server) {
         return;
       }
 
+      ws.clientIp = wsClientIp;
       robotClients.set(robotId, ws);
       touchRobot(robotId);
       await markRobotOnline(robotId, true, wsClientIp);

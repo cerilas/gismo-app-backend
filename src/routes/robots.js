@@ -80,24 +80,25 @@ router.post('/', async (req, res) => {
     }
 
     let query, params;
+    const pairedAt = userId ? new Date() : null;
 
     if (normalizedId) {
       // Client provides its own UUID (iOS generates it)
       query = `
         INSERT INTO robots (id, name, owner_user_id, paired_at)
-        VALUES ($1, $2, $3, CASE WHEN $3 IS NOT NULL THEN NOW() ELSE NULL END)
+        VALUES ($1::uuid, $2::text, $3::uuid, $4::timestamptz)
         ON CONFLICT (id) DO UPDATE SET
           name = EXCLUDED.name,
           owner_user_id = COALESCE(robots.owner_user_id, EXCLUDED.owner_user_id),
           paired_at = COALESCE(robots.paired_at, EXCLUDED.paired_at)
         RETURNING *`;
-      params = [normalizedId, name.trim(), userId];
+      params = [normalizedId, name.trim(), userId, pairedAt];
     } else {
       query = `
         INSERT INTO robots (name, owner_user_id, paired_at)
-        VALUES ($1, $2, CASE WHEN $2 IS NOT NULL THEN NOW() ELSE NULL END)
+        VALUES ($1::text, $2::uuid, $3::timestamptz)
         RETURNING *`;
-      params = [name.trim(), userId];
+      params = [name.trim(), userId, pairedAt];
     }
 
     const { rows } = await pool.query(query, params);
