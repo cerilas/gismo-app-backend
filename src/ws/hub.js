@@ -1,12 +1,22 @@
 const { WebSocket, WebSocketServer } = require('ws');
 const pool = require('../db/pool');
+const { extractClientIp, normalizeIp, recordPassiveAppCloseByIp } = require('../services/telemetry');
 
 const VALID_COMMANDS = new Set(['F', 'B', 'L', 'R', 'S', 'A']);
 const appClients = new Set();
 const robotClients = new Map();
 const robotLastSeenAt = new Map();
 const robotBattery = new Map();
+const robotStopTimers = new Map();
 const ROBOT_STALE_AFTER_MS = 5000;
+
+function clearRobotStopTimer(robotId) {
+  const existing = robotStopTimers.get(robotId);
+  if (existing) {
+    clearTimeout(existing);
+    robotStopTimers.delete(robotId);
+  }
+}
 
 function normalizeRobotId(robotId) {
   return robotId ? String(robotId).toLowerCase() : robotId;
@@ -96,6 +106,7 @@ async function broadcastRobot(robotId) {
 
 async function markRobotOnline(robotId, isOnline, lastIp = null, batteryPercent = null, batteryVoltage = null) {
   const normalizedRobotId = normalizeRobotId(robotId);
+  const cleanIp = normalizeIp(lastIp);
   const { rows } = await pool.query(
     `UPDATE robots
      SET
@@ -103,10 +114,19 @@ async function markRobotOnline(robotId, isOnline, lastIp = null, batteryPercent 
        last_ip = COALESCE($3, last_ip),
        battery_percent = COALESCE($4, battery_percent),
        battery_voltage = COALESCE($5, battery_voltage),
-       last_seen = NOW()
+       last_seen = NOW(),
+       first_online_at = CASE WHEN $2 = TRUE THEN COALESCE(first_online_at, NOW()) ELSE first_online_at END,
+       owner_user_id = COALESCE(
+         owner_user_id,
+         CASE
+           WHEN $3 IS NOT NULL AND $3 <> '127.0.0.1'
+           THEN (SELECT id FROM users WHERE last_app_ip = $3 ORDER BY last_app_open_at DESC NULLS LAST LIMIT 1)
+           ELSE NULL
+         END
+       )
      WHERE id = $1
      RETURNING id, name, last_ip, is_online, battery_percent, battery_voltage, last_seen, created_at`,
-    [normalizedRobotId, isOnline, lastIp, batteryPercent, batteryVoltage]
+    [normalizedRobotId, isOnline, cleanIp, batteryPercent, batteryVoltage]
   );
 
   if (rows[0]) {
@@ -114,9 +134,17 @@ async function markRobotOnline(robotId, isOnline, lastIp = null, batteryPercent 
   }
 }
 
-async function sendCommand(robotId, command) {
+async function sendCommand(robotId, command, durationMs = null) {
   const normalizedRobotId = normalizeRobotId(robotId);
-  const normalizedCommand = command.toUpperCase();
+  const rawStr = String(command || '').trim().toUpperCase();
+  const parts = rawStr.split(/[,:]/);
+  const normalizedCommand = parts[0] ? parts[0].trim() : '';
+  const inlineDuration = parts.length > 1 ? Number(parts[1]) : NaN;
+  const parsedDuration = durationMs !== null && durationMs !== undefined ? Number(durationMs) : inlineDuration;
+  const validDurationMs = Number.isFinite(parsedDuration) && parsedDuration > 0
+    ? Math.max(15, Math.min(15000, Math.round(parsedDuration)))
+    : null;
+
   if (!VALID_COMMANDS.has(normalizedCommand)) {
     throw new Error(`command must be one of: ${[...VALID_COMMANDS].join(', ')}`);
   }
@@ -125,6 +153,9 @@ async function sendCommand(robotId, command) {
   if (!isRobotOnline(normalizedRobotId) || !robotSocket || robotSocket.readyState !== WebSocket.OPEN) {
     throw new Error('Robot is not connected');
   }
+
+  // Yeni bir komut geldiğinde önceki otomatik durdurma zamanlayıcısını iptal et
+  clearRobotStopTimer(normalizedRobotId);
 
   if (normalizedCommand === 'A') {
     const commandPayload = {
@@ -152,17 +183,40 @@ async function sendCommand(robotId, command) {
   //  • Uygulamadan gelen komutlar robota tam olarak geldiği sırada ulaşır
   //    (önceden her komut DB sorgularını beklediği için kısa "L" → "S" darbelerinde
   //     "S", "L"den önce varabiliyor ve robot dönmeye devam edebiliyordu).
-  //  • DB gecikmesi motor gecikmesine eklenmez (yüz takibi için kritik).
+  //  • DB gecikmesi motor gecikmesine eklenmez (yüz takibi ve kinematik adımlar için kritik).
+  //  • duration_ms gönderildiyse hem ESP32 donanım zamanlayıcısına iletilir hem de
+  //    sunucu tarafında tam sürede otomatik 'S' (Dur) garantisi sağlanır.
   const createdAt = new Date().toISOString();
-  const didSend = safeSend(robotSocket, {
+  const wsPayload = {
     type: 'command',
     id: null,
     command: normalizedCommand,
     created_at: createdAt,
-  });
+  };
+  if (validDurationMs !== null && normalizedCommand !== 'S') {
+    wsPayload.duration_ms = validDurationMs;
+  }
+
+  const didSend = safeSend(robotSocket, wsPayload);
 
   if (!didSend) {
     throw new Error('Robot is not connected');
+  }
+
+  if (validDurationMs !== null && normalizedCommand !== 'S') {
+    const timer = setTimeout(() => {
+      robotStopTimers.delete(normalizedRobotId);
+      const currentSocket = robotClients.get(normalizedRobotId);
+      if (currentSocket && currentSocket.readyState === WebSocket.OPEN) {
+        safeSend(currentSocket, {
+          type: 'command',
+          id: null,
+          command: 'S',
+          created_at: new Date().toISOString(),
+        });
+      }
+    }, validDurationMs);
+    robotStopTimers.set(normalizedRobotId, timer);
   }
 
   // Geçmiş kaydı arka planda, robot başına sıralı olarak yazılır (pool taşmasını önler).
@@ -173,6 +227,7 @@ async function sendCommand(robotId, command) {
     id: null,
     robot_id: normalizedRobotId,
     command: normalizedCommand,
+    duration_ms: validDurationMs,
     created_at: createdAt,
   };
 }
@@ -307,6 +362,7 @@ function attachWebSocketServer(server) {
 
     const role = url.searchParams.get('role') || 'app';
     const robotId = normalizeRobotId(url.searchParams.get('robot_id'));
+    const wsClientIp = extractClientIp(req);
 
     if (role === 'robot') {
       if (!robotId) {
@@ -316,7 +372,7 @@ function attachWebSocketServer(server) {
 
       robotClients.set(robotId, ws);
       touchRobot(robotId);
-      await markRobotOnline(robotId, true);
+      await markRobotOnline(robotId, true, wsClientIp);
       console.log(`Robot connected: ${robotId}`);
       safeSend(ws, { type: 'connected', role: 'robot', robot_id: robotId });
 
@@ -331,11 +387,14 @@ function attachWebSocketServer(server) {
         }
       });
     } else {
+      const connectedAt = Date.now();
       appClients.add(ws);
       safeSend(ws, { type: 'connected', role: 'app' });
 
       ws.on('close', () => {
         appClients.delete(ws);
+        const durationSec = Math.max(1, Math.round((Date.now() - connectedAt) / 1000));
+        recordPassiveAppCloseByIp(wsClientIp, durationSec);
       });
     }
 
@@ -363,8 +422,8 @@ function attachWebSocketServer(server) {
           break;
         }
         case 'command': {
-          console.log(`Command request from app: robot=${message.robot_id} command=${message.command}`);
-          const command = await sendCommand(message.robot_id, message.command);
+          console.log(`Command request from app: robot=${message.robot_id} command=${message.command} duration_ms=${message.duration_ms ?? 'none'}`);
+          const command = await sendCommand(message.robot_id, message.command, message.duration_ms);
           safeSend(ws, { type: 'command_ack', request_id: message.request_id, command });
           break;
         }

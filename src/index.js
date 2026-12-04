@@ -12,9 +12,11 @@ const authRouter        = require('./routes/auth');
 const memoriesRouter    = require('./routes/memories');
 const robotsRouter      = require('./routes/robots');
 const commandsRouter    = require('./routes/commands');
+const adminRouter       = require('./routes/admin');
 const { attachWebSocketServer } = require('./ws/hub');
 
 const app  = express();
+app.set('trust proxy', 1);
 const server = http.createServer(app);
 const PORT = process.env.PORT || 3000;
 
@@ -23,7 +25,7 @@ const PORT = process.env.PORT || 3000;
 // ─────────────────────────────────────────────
 app.use(helmet());
 app.use(cors({ origin: '*' }));  // Restrict in production if needed
-app.use(express.json({ limit: '10kb' }));
+app.use(express.json({ limit: '64kb' }));
 
 // Rate limiting — 200 req/min per IP
 app.use(rateLimit({
@@ -62,6 +64,7 @@ app.use('/api/auth',     authRouter);
 app.use('/api/memories', memoriesRouter);
 app.use('/api/robots',   robotsRouter);
 app.use('/api/commands', commandsRouter);
+app.use('/api/admin',    adminRouter);
 
 // 404 handler
 app.use((req, res) => {

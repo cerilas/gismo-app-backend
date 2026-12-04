@@ -1,6 +1,7 @@
 const express = require('express');
 const crypto  = require('crypto');
 const pool    = require('../db/pool');
+const { extractClientIp, recordPassiveAppActivity } = require('../services/telemetry');
 
 const router = express.Router();
 
@@ -585,6 +586,7 @@ router.post('/register', async (req, res) => {
     );
 
     const token = signToken({ id: savedUser.id, email: savedUser.email });
+    recordPassiveAppActivity(savedUser.id, extractClientIp(req));
     console.log(`[Auth] User registered & verified in DB: ${savedUser.id} (${cleanEmail} / 0${digits})`);
 
     return res.status(201).json({
@@ -674,6 +676,7 @@ router.post('/login', async (req, res) => {
     );
     const updatedUser = updatedRes.rows[0] || user;
     const token = signToken({ id: updatedUser.id, email: updatedUser.email });
+    recordPassiveAppActivity(updatedUser.id, extractClientIp(req));
 
     return res.json({
       success: true,
@@ -738,6 +741,7 @@ router.post('/login-otp', async (req, res) => {
 
     const user = updatedRes.rows[0];
     const token = signToken({ id: user.id, email: user.email });
+    recordPassiveAppActivity(user.id, extractClientIp(req));
 
     return res.json({
       success: true,
@@ -864,6 +868,7 @@ router.post('/google', async (req, res) => {
     }
 
     const token = signToken({ id: user.id, email: user.email });
+    recordPassiveAppActivity(user.id, extractClientIp(req));
     return res.json({
       success: true,
       token,
@@ -980,6 +985,7 @@ router.post('/apple', async (req, res) => {
     }
 
     const token = signToken({ id: user.id, email: user.email });
+    recordPassiveAppActivity(user.id, extractClientIp(req));
     return res.json({
       success: true,
       token,
@@ -1009,6 +1015,7 @@ router.get('/me', requireUserAuth, async (req, res) => {
     if (result.rows.length === 0) {
       return res.status(401).json({ error: 'Kullanıcı bulunamadı.' });
     }
+    recordPassiveAppActivity(result.rows[0].id, extractClientIp(req));
     return res.json({
       authenticated: true,
       user: formatUser(result.rows[0]),

@@ -1,5 +1,6 @@
 const express = require('express');
 const pool    = require('../db/pool');
+const { extractClientIp, recordPassiveAppActivity } = require('../services/telemetry');
 
 const router = express.Router();
 
@@ -15,6 +16,9 @@ router.get('/', async (req, res) => {
 
     let result;
     if (userId) {
+      if (/^[0-9a-fA-F-]{36}$/.test(userId)) {
+        recordPassiveAppActivity(userId, extractClientIp(req));
+      }
       // Strictly isolate memories per authenticated user_id
       result = await pool.query(
         `SELECT * FROM user_memories
@@ -103,6 +107,10 @@ router.post('/', async (req, res) => {
         [validUserId, cleanDeviceId, cleanCategory, cleanSubject, cleanContent]
       );
       saved = inserted.rows[0];
+    }
+
+    if (validUserId) {
+      recordPassiveAppActivity(validUserId, extractClientIp(req));
     }
 
     return res.status(201).json({ success: true, memory: saved });

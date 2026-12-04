@@ -20,6 +20,8 @@ CREATE TABLE IF NOT EXISTS robots (
 
 ALTER TABLE robots ADD COLUMN IF NOT EXISTS battery_percent INTEGER;
 ALTER TABLE robots ADD COLUMN IF NOT EXISTS battery_voltage REAL;
+ALTER TABLE robots ADD COLUMN IF NOT EXISTS first_online_at TIMESTAMP WITH TIME ZONE;
+ALTER TABLE robots ADD COLUMN IF NOT EXISTS owner_user_id UUID;
 
 -- ─────────────────────────────────────────────
 -- COMMANDS TABLE
@@ -63,6 +65,11 @@ CREATE TABLE IF NOT EXISTS users (
 );
 
 ALTER TABLE users ADD COLUMN IF NOT EXISTS apple_id TEXT UNIQUE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS last_app_open_at TIMESTAMP WITH TIME ZONE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS last_app_close_at TIMESTAMP WITH TIME ZONE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS last_app_duration_sec INTEGER;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS last_app_ip TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS active_session_start TIMESTAMP WITH TIME ZONE;
 
 CREATE INDEX IF NOT EXISTS idx_users_email
   ON users(LOWER(email));
@@ -128,6 +135,48 @@ CREATE INDEX IF NOT EXISTS idx_user_memories_user
 
 CREATE INDEX IF NOT EXISTS idx_user_memories_device
   ON user_memories(device_id, updated_at DESC);
+
+-- ─────────────────────────────────────────────
+-- PASSIVE APP SESSIONS & ADMIN CRM TABLES
+-- ─────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS user_app_sessions (
+  id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id      UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  ip_address   TEXT,
+  started_at   TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+  ended_at     TIMESTAMP WITH TIME ZONE,
+  duration_sec INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_app_sessions_user
+  ON user_app_sessions(user_id, started_at DESC);
+
+CREATE TABLE IF NOT EXISTS admin_user_notes (
+  id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id    UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  author     TEXT NOT NULL DEFAULT 'Admin',
+  content    TEXT NOT NULL,
+  created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_admin_user_notes_user
+  ON admin_user_notes(user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS admin_user_issues (
+  id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id         UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  title           TEXT NOT NULL,
+  description     TEXT,
+  severity        TEXT NOT NULL DEFAULT 'medium',
+  status          TEXT NOT NULL DEFAULT 'open',
+  resolution_note TEXT,
+  created_at      TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+  updated_at      TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+  resolved_at     TIMESTAMP WITH TIME ZONE
+);
+
+CREATE INDEX IF NOT EXISTS idx_admin_user_issues_user
+  ON admin_user_issues(user_id, created_at DESC);
 `;
 
 async function migrate() {
