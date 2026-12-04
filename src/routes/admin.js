@@ -9,6 +9,35 @@ function formatPublicPhone(cleanPhone) {
   return cleanPhone.startsWith('0') ? cleanPhone : `0${cleanPhone}`;
 }
 
+function maskApiKey(rawKey) {
+  const k = String(rawKey || '').trim();
+  if (!k) return '';
+  if (k.length <= 10) return '••••••••';
+  return `${k.slice(0, 6)}••••${k.slice(-4)}`;
+}
+
+function mapAdminUserBase(u, primaryRobotId = null) {
+  const rawKey = String(u.custom_api_key || '').trim();
+  return {
+    id: u.id,
+    fullName: (u.full_name || '').trim() || (u.email ? u.email.split('@')[0] : 'Milo Kullanıcısı'),
+    email: u.email || '',
+    phone: formatPublicPhone(u.phone),
+    phoneVerified: Boolean(u.phone_verified && u.phone),
+    authProvider: u.auth_provider || 'phone_email',
+    createdAt: u.created_at,
+    lastLoginAt: u.last_login_at,
+    lastAppOpenAt: u.last_app_open_at || u.last_login_at,
+    lastAppCloseAt: u.last_app_close_at,
+    lastAppDurationSec: u.last_app_duration_sec,
+    lastAppIp: u.last_app_ip,
+    defaultRobotId: primaryRobotId || u.default_robot_id || null,
+    hasApiKey: Boolean(rawKey),
+    apiKeyMasked: maskApiKey(rawKey),
+    apiKeyUpdatedAt: u.custom_api_key_updated_at || null,
+  };
+}
+
 function isRobotEffectivelyOnline(r) {
   return Boolean(
     r && r.is_online && r.last_seen && Date.now() - new Date(r.last_seen).getTime() <= 15000
@@ -119,6 +148,8 @@ router.get('/users', async (req, res) => {
          u.last_app_duration_sec,
          u.last_app_ip,
          u.default_robot_id,
+         u.custom_api_key,
+         u.custom_api_key_updated_at,
          (SELECT COUNT(*)::int FROM user_memories m WHERE m.user_id = u.id) AS memories_count,
          (SELECT COUNT(*)::int FROM admin_user_notes n WHERE n.user_id = u.id) AS notes_count,
          (SELECT COUNT(*)::int FROM admin_user_issues i WHERE i.user_id = u.id AND i.status IN ('open', 'in_progress')) AS open_issues_count
@@ -155,19 +186,7 @@ router.get('/users', async (req, res) => {
       const primaryRobot = robots[0] || null;
 
       return {
-        id: u.id,
-        fullName: (u.full_name || '').trim() || (u.email ? u.email.split('@')[0] : 'Milo Kullanıcısı'),
-        email: u.email || '',
-        phone: formatPublicPhone(u.phone),
-        phoneVerified: Boolean(u.phone_verified && u.phone),
-        authProvider: u.auth_provider || 'phone_email',
-        createdAt: u.created_at,
-        lastLoginAt: u.last_login_at,
-        lastAppOpenAt: u.last_app_open_at || u.last_login_at,
-        lastAppCloseAt: u.last_app_close_at,
-        lastAppDurationSec: u.last_app_duration_sec,
-        lastAppIp: u.last_app_ip,
-        defaultRobotId: primaryRobot?.id || u.default_robot_id || null,
+        ...mapAdminUserBase(u, primaryRobot?.id),
         memoriesCount: u.memories_count || 0,
         notesCount: u.notes_count || 0,
         openIssuesCount: u.open_issues_count || 0,
@@ -301,19 +320,8 @@ router.get('/users/:id', async (req, res) => {
     return res.json({
       ok: true,
       user: {
-        id: u.id,
-        fullName: (u.full_name || '').trim() || (u.email ? u.email.split('@')[0] : 'Milo Kullanıcısı'),
-        email: u.email || '',
-        phone: formatPublicPhone(u.phone),
-        phoneVerified: Boolean(u.phone_verified && u.phone),
-        authProvider: u.auth_provider || 'phone_email',
-        createdAt: u.created_at,
-        lastLoginAt: u.last_login_at,
-        lastAppOpenAt: u.last_app_open_at || u.last_login_at,
-        lastAppCloseAt: u.last_app_close_at,
-        lastAppDurationSec: u.last_app_duration_sec,
-        lastAppIp: u.last_app_ip,
-        defaultRobotId: sortedRobots[0]?.id || u.default_robot_id || null,
+        ...mapAdminUserBase(u, sortedRobots[0]?.id),
+        customApiKey: String(u.custom_api_key || '').trim(),
       },
       robots: sortedRobots,
       unassignedRobots: unassignedRes.rows,
@@ -418,6 +426,65 @@ router.delete('/users/:id/robots/:robotId', async (req, res) => {
       [userId, robotId]
     );
     return res.json({ ok: true });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// PUT /api/admin/users/:id/api-key
+router.put('/users/:id/api-key', async (req, res) => {
+  const userId = String(req.params.id || '').trim();
+  const apiKey = String(req.body?.api_key || '').trim();
+  if (!UUID_RE.test(userId)) {
+    return res.status(400).json({ ok: false, error: 'Geçersiz kullanıcı ID' });
+  }
+  if (!apiKey || apiKey.length < 30 || /\s/.test(apiKey)) {
+    return res.status(400).json({
+      ok: false,
+      error: 'Geçerli bir Gemini API anahtarı girin (boşluksuz, en az 30 karakter; iOS uygulaması ile uyumlu).',
+    });
+  }
+  try {
+    const { rows } = await pool.query(
+      `UPDATE users
+       SET custom_api_key = $2, custom_api_key_updated_at = NOW()
+       WHERE id = $1
+       RETURNING id, custom_api_key, custom_api_key_updated_at`,
+      [userId, apiKey]
+    );
+    if (!rows.length) {
+      return res.status(404).json({ ok: false, error: 'Kullanıcı bulunamadı' });
+    }
+    return res.json({
+      ok: true,
+      hasApiKey: true,
+      customApiKey: rows[0].custom_api_key,
+      apiKeyMasked: maskApiKey(rows[0].custom_api_key),
+      apiKeyUpdatedAt: rows[0].custom_api_key_updated_at,
+    });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// DELETE /api/admin/users/:id/api-key
+router.delete('/users/:id/api-key', async (req, res) => {
+  const userId = String(req.params.id || '').trim();
+  if (!UUID_RE.test(userId)) {
+    return res.status(400).json({ ok: false, error: 'Geçersiz kullanıcı ID' });
+  }
+  try {
+    const { rows } = await pool.query(
+      `UPDATE users
+       SET custom_api_key = NULL, custom_api_key_updated_at = NULL
+       WHERE id = $1
+       RETURNING id`,
+      [userId]
+    );
+    if (!rows.length) {
+      return res.status(404).json({ ok: false, error: 'Kullanıcı bulunamadı' });
+    }
+    return res.json({ ok: true, hasApiKey: false, customApiKey: '', apiKeyMasked: '', apiKeyUpdatedAt: null });
   } catch (err) {
     return res.status(500).json({ ok: false, error: err.message });
   }
