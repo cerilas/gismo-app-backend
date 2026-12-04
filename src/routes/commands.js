@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const pool = require('../db/pool');
 const { sendCommand } = require('../ws/hub');
+const { extractClientIp, associateRobotWithClientIp } = require('../services/telemetry');
 
 // Valid command characters
 const VALID_COMMANDS = new Set(['F', 'B', 'L', 'R', 'S']);
@@ -11,12 +12,13 @@ const VALID_COMMANDS = new Set(['F', 'B', 'L', 'R', 'S']);
 // Body: { robot_id: UUID, command: 'F'|'B'|'L'|'R'|'S' }
 // ─────────────────────────────────────────────
 router.post('/', async (req, res) => {
-  const { robot_id, command } = req.body;
+  const { robot_id, command, duration_ms } = req.body;
 
   if (!robot_id) {
     return res.status(400).json({ error: 'Validation error', message: 'robot_id is required' });
   }
-  if (!command || !VALID_COMMANDS.has(command.toUpperCase())) {
+  const baseCmd = typeof command === 'string' ? command.trim().split(/[,:]/)[0].toUpperCase() : '';
+  if (!baseCmd || !VALID_COMMANDS.has(baseCmd)) {
     return res.status(400).json({
       error: 'Validation error',
       message: `command must be one of: ${[...VALID_COMMANDS].join(', ')}`
@@ -24,7 +26,8 @@ router.post('/', async (req, res) => {
   }
 
   try {
-    const data = await sendCommand(robot_id, command);
+    const data = await sendCommand(robot_id, command, duration_ms);
+    associateRobotWithClientIp(robot_id, extractClientIp(req));
     res.status(201).json({ success: true, data });
   } catch (err) {
     console.error('POST /commands error:', err.message);

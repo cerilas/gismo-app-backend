@@ -58,14 +58,80 @@ async function recordPassiveAppActivity(userId, clientIp = null) {
     if (cleanIp && cleanIp !== '127.0.0.1') {
       await pool.query(
         `UPDATE robots
-         SET owner_user_id = $1
+         SET
+           owner_user_id = $1,
+           paired_at = COALESCE(paired_at, NOW())
          WHERE owner_user_id IS NULL
            AND last_ip = $2`,
         [userId, cleanIp]
       );
     }
+
+    // Ensure the user has a default_robot_id pinned to their first paired robot if not already set
+    await pool.query(
+      `UPDATE users u
+       SET default_robot_id = sub.id
+       FROM (
+         SELECT id
+         FROM robots
+         WHERE owner_user_id = $1
+         ORDER BY COALESCE(paired_at, first_online_at, created_at) ASC
+         LIMIT 1
+       ) sub
+       WHERE u.id = $1
+         AND u.default_robot_id IS NULL`,
+      [userId]
+    );
   } catch (err) {
     console.warn('[Telemetry] passive open update skipped:', err.message);
+  }
+}
+
+async function ensureDefaultRobotForUser(userId, robotId) {
+  if (!userId || !robotId) return;
+  try {
+    await pool.query(
+      `UPDATE users
+       SET default_robot_id = COALESCE(default_robot_id, $2::uuid)
+       WHERE id = $1`,
+      [userId, String(robotId).toLowerCase()]
+    );
+  } catch (err) {
+    console.warn('[Telemetry] default robot pin skipped:', err.message);
+  }
+}
+
+async function associateRobotWithClientIp(robotId, clientIp) {
+  const cleanIp = normalizeIp(clientIp);
+  if (!robotId || !cleanIp || cleanIp === '127.0.0.1') return;
+  const normalizedRobotId = String(robotId).toLowerCase();
+  try {
+    const userRes = await pool.query(
+      `SELECT id
+       FROM users
+       WHERE last_app_ip = $1
+       ORDER BY last_app_open_at DESC NULLS LAST, last_login_at DESC NULLS LAST
+       LIMIT 1`,
+      [cleanIp]
+    );
+    if (!userRes.rows.length) return;
+    const userId = userRes.rows[0].id;
+
+    const { rows } = await pool.query(
+      `UPDATE robots
+       SET
+         owner_user_id = COALESCE(owner_user_id, $1),
+         paired_at = COALESCE(paired_at, NOW())
+       WHERE id = $2
+       RETURNING id, owner_user_id`,
+      [userId, normalizedRobotId]
+    );
+
+    if (rows[0]?.owner_user_id === userId) {
+      await ensureDefaultRobotForUser(userId, rows[0].id);
+    }
+  } catch (err) {
+    console.warn('[Telemetry] robot-IP association skipped:', err.message);
   }
 }
 
@@ -127,4 +193,6 @@ module.exports = {
   extractClientIp,
   recordPassiveAppActivity,
   recordPassiveAppCloseByIp,
+  ensureDefaultRobotForUser,
+  associateRobotWithClientIp,
 };

@@ -1,6 +1,12 @@
 const { WebSocket, WebSocketServer } = require('ws');
 const pool = require('../db/pool');
-const { extractClientIp, normalizeIp, recordPassiveAppCloseByIp } = require('../services/telemetry');
+const {
+  extractClientIp,
+  normalizeIp,
+  recordPassiveAppCloseByIp,
+  ensureDefaultRobotForUser,
+  associateRobotWithClientIp,
+} = require('../services/telemetry');
 
 const VALID_COMMANDS = new Set(['F', 'B', 'L', 'R', 'S', 'A']);
 const appClients = new Set();
@@ -123,13 +129,25 @@ async function markRobotOnline(robotId, isOnline, lastIp = null, batteryPercent 
            THEN (SELECT id FROM users WHERE last_app_ip = $3 ORDER BY last_app_open_at DESC NULLS LAST LIMIT 1)
            ELSE NULL
          END
+       ),
+       paired_at = COALESCE(
+         paired_at,
+         CASE
+           WHEN owner_user_id IS NOT NULL
+             OR ($3 IS NOT NULL AND $3 <> '127.0.0.1' AND EXISTS (SELECT 1 FROM users WHERE last_app_ip = $3))
+           THEN NOW()
+           ELSE NULL
+         END
        )
      WHERE id = $1
-     RETURNING id, name, last_ip, is_online, battery_percent, battery_voltage, last_seen, created_at`,
+     RETURNING id, name, last_ip, is_online, battery_percent, battery_voltage, last_seen, created_at, owner_user_id`,
     [normalizedRobotId, isOnline, cleanIp, batteryPercent, batteryVoltage]
   );
 
   if (rows[0]) {
+    if (rows[0].owner_user_id) {
+      ensureDefaultRobotForUser(rows[0].owner_user_id, rows[0].id);
+    }
     broadcastToApps({ type: 'robot_update', robot: normalizeRobot(rows[0]) });
   }
 }
@@ -253,7 +271,7 @@ function logCommandAsync(robotId, command) {
   });
 }
 
-async function registerRobot(name, id = null) {
+async function registerRobot(name, id = null, clientIp = null) {
   if (!name || typeof name !== 'string' || name.trim().length === 0) {
     throw new Error('name is required');
   }
@@ -275,6 +293,9 @@ async function registerRobot(name, id = null) {
       );
 
   const robot = normalizeRobot(rows[0]);
+  if (clientIp) {
+    await associateRobotWithClientIp(robot.id, clientIp);
+  }
   broadcastToApps({ type: 'robot_upserted', robot });
   return robot;
 }
@@ -411,7 +432,7 @@ function attachWebSocketServer(server) {
           break;
         }
         case 'register_robot': {
-          const robot = await registerRobot(message.name, message.id);
+          const robot = await registerRobot(message.name, message.id, wsClientIp);
           safeSend(ws, { type: 'robot_registered', request_id: message.request_id, robot });
           break;
         }
@@ -424,6 +445,9 @@ function attachWebSocketServer(server) {
         case 'command': {
           console.log(`Command request from app: robot=${message.robot_id} command=${message.command} duration_ms=${message.duration_ms ?? 'none'}`);
           const command = await sendCommand(message.robot_id, message.command, message.duration_ms);
+          if (wsClientIp) {
+            associateRobotWithClientIp(message.robot_id, wsClientIp);
+          }
           safeSend(ws, { type: 'command_ack', request_id: message.request_id, command });
           break;
         }

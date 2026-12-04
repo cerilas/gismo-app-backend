@@ -9,6 +9,56 @@ function formatPublicPhone(cleanPhone) {
   return cleanPhone.startsWith('0') ? cleanPhone : `0${cleanPhone}`;
 }
 
+function isRobotEffectivelyOnline(r) {
+  return Boolean(
+    r && r.is_online && r.last_seen && Date.now() - new Date(r.last_seen).getTime() <= 15000
+  );
+}
+
+function sortAndMapUserRobots(rawRobots, userId, defaultRobotId) {
+  const mapped = rawRobots.map((r) => ({
+    id: r.id,
+    name: r.name,
+    isOnline: isRobotEffectivelyOnline(r),
+    linkedExplicitly: Boolean(r.owner_user_id && r.owner_user_id === userId),
+    batteryPercent: r.battery_percent,
+    batteryVoltage: r.battery_voltage,
+    firstSetupAt: r.first_setup_at,
+    firstOnlineAt: r.first_online_at || r.last_seen,
+    pairedAt: r.paired_at || r.first_online_at || r.first_setup_at,
+    lastSeen: r.last_seen,
+    lastIp: r.last_ip,
+    commandsCount: r.commands_count || 0,
+  }));
+
+  mapped.sort((a, b) => {
+    const aDef = defaultRobotId && a.id === defaultRobotId ? 1 : 0;
+    const bDef = defaultRobotId && b.id === defaultRobotId ? 1 : 0;
+    if (aDef !== bDef) return bDef - aDef;
+
+    if (a.linkedExplicitly !== b.linkedExplicitly) {
+      return a.linkedExplicitly ? -1 : 1;
+    }
+
+    const aPaired = a.pairedAt ? new Date(a.pairedAt).getTime() : Number.MAX_SAFE_INTEGER;
+    const bPaired = b.pairedAt ? new Date(b.pairedAt).getTime() : Number.MAX_SAFE_INTEGER;
+    if (aPaired !== bPaired) return aPaired - bPaired;
+
+    if (a.isOnline !== b.isOnline) return a.isOnline ? -1 : 1;
+    const aSeen = a.lastSeen ? new Date(a.lastSeen).getTime() : 0;
+    const bSeen = b.lastSeen ? new Date(b.lastSeen).getTime() : 0;
+    return bSeen - aSeen;
+  });
+
+  const explicitDefaultIdx = defaultRobotId ? mapped.findIndex((r) => r.id === defaultRobotId) : -1;
+  const effectiveDefaultIdx = explicitDefaultIdx >= 0 ? explicitDefaultIdx : mapped.length > 0 ? 0 : -1;
+
+  return mapped.map((r, idx) => ({
+    ...r,
+    isDefault: idx === effectiveDefaultIdx,
+  }));
+}
+
 // GET /api/admin/overview
 router.get('/overview', async (_req, res) => {
   try {
@@ -68,6 +118,7 @@ router.get('/users', async (req, res) => {
          u.last_app_close_at,
          u.last_app_duration_sec,
          u.last_app_ip,
+         u.default_robot_id,
          (SELECT COUNT(*)::int FROM user_memories m WHERE m.user_id = u.id) AS memories_count,
          (SELECT COUNT(*)::int FROM admin_user_notes n WHERE n.user_id = u.id) AS notes_count,
          (SELECT COUNT(*)::int FROM admin_user_issues i WHERE i.user_id = u.id AND i.status IN ('open', 'in_progress')) AS open_issues_count
@@ -86,26 +137,22 @@ router.get('/users', async (req, res) => {
          r.last_seen,
          r.created_at AS first_setup_at,
          r.first_online_at,
+         r.paired_at,
          r.owner_user_id,
          (SELECT COUNT(*)::int FROM commands c WHERE c.robot_id = r.id) AS commands_count
        FROM robots r
-       ORDER BY COALESCE(r.last_seen, r.created_at) DESC`
+       ORDER BY COALESCE(r.paired_at, r.first_online_at, r.created_at) ASC`
     );
 
     const users = userRows.map((u) => {
-      const linkedRobots = robotRows.filter(
+      const matchedRows = robotRows.filter(
         (r) =>
           (r.owner_user_id && r.owner_user_id === u.id) ||
           (!r.owner_user_id && u.last_app_ip && r.last_ip && u.last_app_ip === r.last_ip && u.last_app_ip !== '127.0.0.1')
       );
 
-      const primaryRobot = linkedRobots[0] || null;
-      const effectiveOnline = Boolean(
-        primaryRobot &&
-          primaryRobot.is_online &&
-          primaryRobot.last_seen &&
-          Date.now() - new Date(primaryRobot.last_seen).getTime() <= 15000
-      );
+      const robots = sortAndMapUserRobots(matchedRows, u.id, u.default_robot_id);
+      const primaryRobot = robots[0] || null;
 
       return {
         id: u.id,
@@ -120,38 +167,13 @@ router.get('/users', async (req, res) => {
         lastAppCloseAt: u.last_app_close_at,
         lastAppDurationSec: u.last_app_duration_sec,
         lastAppIp: u.last_app_ip,
+        defaultRobotId: primaryRobot?.id || u.default_robot_id || null,
         memoriesCount: u.memories_count || 0,
         notesCount: u.notes_count || 0,
         openIssuesCount: u.open_issues_count || 0,
-        robot: primaryRobot
-          ? {
-              id: primaryRobot.id,
-              name: primaryRobot.name,
-              isOnline: effectiveOnline,
-              batteryPercent: primaryRobot.battery_percent,
-              batteryVoltage: primaryRobot.battery_voltage,
-              firstSetupAt: primaryRobot.first_setup_at,
-              firstOnlineAt: primaryRobot.first_online_at || primaryRobot.last_seen,
-              lastSeen: primaryRobot.last_seen,
-              lastIp: primaryRobot.last_ip,
-              commandsCount: primaryRobot.commands_count || 0,
-              linkedExplicitly: Boolean(primaryRobot.owner_user_id === u.id),
-            }
-          : null,
-        robots: linkedRobots.map((r) => ({
-          id: r.id,
-          name: r.name,
-          isOnline: Boolean(
-            r.is_online && r.last_seen && Date.now() - new Date(r.last_seen).getTime() <= 15000
-          ),
-          batteryPercent: r.battery_percent,
-          batteryVoltage: r.battery_voltage,
-          firstSetupAt: r.first_setup_at,
-          firstOnlineAt: r.first_online_at || r.last_seen,
-          lastSeen: r.last_seen,
-          lastIp: r.last_ip,
-          commandsCount: r.commands_count || 0,
-        })),
+        robot: primaryRobot,
+        robots,
+        robotsCount: robots.length,
       };
     });
 
@@ -162,8 +184,7 @@ router.get('/users', async (req, res) => {
             u.email,
             u.phone,
             u.authProvider,
-            u.robot?.name || '',
-            u.robot?.id || '',
+            ...u.robots.map((r) => `${r.name} ${r.id}`),
           ]
             .join(' ')
             .toLowerCase();
@@ -210,12 +231,13 @@ router.get('/users/:id', async (req, res) => {
 
     const [robotsRes, unassignedRes, memoriesRes, notesRes, issuesRes, sessionsRes] = await Promise.all([
       pool.query(
-        `SELECT id, name, last_ip, is_online, battery_percent, battery_voltage,
-                last_seen, created_at AS first_setup_at, first_online_at, owner_user_id
-         FROM robots
-         WHERE owner_user_id = $1
-            OR (owner_user_id IS NULL AND $2::text IS NOT NULL AND last_ip = $2 AND $2 <> '127.0.0.1')
-         ORDER BY COALESCE(last_seen, created_at) DESC`,
+        `SELECT r.id, r.name, r.last_ip, r.is_online, r.battery_percent, r.battery_voltage,
+                r.last_seen, r.created_at AS first_setup_at, r.first_online_at, r.paired_at, r.owner_user_id,
+                (SELECT COUNT(*)::int FROM commands c WHERE c.robot_id = r.id) AS commands_count
+         FROM robots r
+         WHERE r.owner_user_id = $1
+            OR (r.owner_user_id IS NULL AND $2::text IS NOT NULL AND r.last_ip = $2 AND $2 <> '127.0.0.1')
+         ORDER BY COALESCE(r.paired_at, r.first_online_at, r.created_at) ASC`,
         [userId, u.last_app_ip || null]
       ),
       pool.query(
@@ -274,6 +296,8 @@ router.get('/users/:id', async (req, res) => {
       commands = cmdRes.rows;
     }
 
+    const sortedRobots = sortAndMapUserRobots(robotsRes.rows, userId, u.default_robot_id);
+
     return res.json({
       ok: true,
       user: {
@@ -289,21 +313,9 @@ router.get('/users/:id', async (req, res) => {
         lastAppCloseAt: u.last_app_close_at,
         lastAppDurationSec: u.last_app_duration_sec,
         lastAppIp: u.last_app_ip,
+        defaultRobotId: sortedRobots[0]?.id || u.default_robot_id || null,
       },
-      robots: robotsRes.rows.map((r) => ({
-        id: r.id,
-        name: r.name,
-        isOnline: Boolean(
-          r.is_online && r.last_seen && Date.now() - new Date(r.last_seen).getTime() <= 15000
-        ),
-        batteryPercent: r.battery_percent,
-        batteryVoltage: r.battery_voltage,
-        lastIp: r.last_ip,
-        firstSetupAt: r.first_setup_at,
-        firstOnlineAt: r.first_online_at || r.last_seen,
-        lastSeen: r.last_seen,
-        linkedExplicitly: r.owner_user_id === userId,
-      })),
+      robots: sortedRobots,
       unassignedRobots: unassignedRes.rows,
       memories: memoriesRes.rows,
       commands,
@@ -328,18 +340,84 @@ router.get('/users/:id', async (req, res) => {
 router.post('/users/:id/link-robot', async (req, res) => {
   const userId = String(req.params.id || '').trim();
   const robotId = String(req.body?.robot_id || '').trim();
+  const makeDefault = Boolean(req.body?.make_default);
   if (!UUID_RE.test(userId) || !UUID_RE.test(robotId)) {
     return res.status(400).json({ ok: false, error: 'Geçersiz kullanıcı veya robot ID' });
   }
   try {
     const { rows } = await pool.query(
-      `UPDATE robots SET owner_user_id = $1 WHERE id = $2 RETURNING id, name, owner_user_id`,
+      `UPDATE robots
+       SET owner_user_id = $1, paired_at = COALESCE(paired_at, NOW())
+       WHERE id = $2
+       RETURNING id, name, owner_user_id`,
       [userId, robotId]
     );
     if (!rows.length) {
       return res.status(404).json({ ok: false, error: 'Robot bulunamadı' });
     }
+    if (makeDefault) {
+      await pool.query('UPDATE users SET default_robot_id = $2 WHERE id = $1', [userId, robotId]);
+    } else {
+      await pool.query('UPDATE users SET default_robot_id = COALESCE(default_robot_id, $2) WHERE id = $1', [userId, robotId]);
+    }
     return res.json({ ok: true, robot: rows[0] });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// POST /api/admin/users/:id/default-robot
+router.post('/users/:id/default-robot', async (req, res) => {
+  const userId = String(req.params.id || '').trim();
+  const robotId = String(req.body?.robot_id || '').trim();
+  if (!UUID_RE.test(userId) || !UUID_RE.test(robotId)) {
+    return res.status(400).json({ ok: false, error: 'Geçersiz kullanıcı veya robot ID' });
+  }
+  try {
+    const robotRes = await pool.query(
+      `UPDATE robots
+       SET owner_user_id = $1, paired_at = COALESCE(paired_at, NOW())
+       WHERE id = $2
+       RETURNING id, name, owner_user_id`,
+      [userId, robotId]
+    );
+    if (!robotRes.rows.length) {
+      return res.status(404).json({ ok: false, error: 'Robot bulunamadı' });
+    }
+    const userRes = await pool.query(
+      `UPDATE users SET default_robot_id = $2 WHERE id = $1 RETURNING id, default_robot_id`,
+      [userId, robotId]
+    );
+    if (!userRes.rows.length) {
+      return res.status(404).json({ ok: false, error: 'Kullanıcı bulunamadı' });
+    }
+    return res.json({ ok: true, defaultRobotId: robotId, robot: robotRes.rows[0] });
+  } catch (err) {
+    return res.status(500).json({ ok: false, error: err.message });
+  }
+});
+
+// DELETE /api/admin/users/:id/robots/:robotId
+router.delete('/users/:id/robots/:robotId', async (req, res) => {
+  const userId = String(req.params.id || '').trim();
+  const robotId = String(req.params.robotId || '').trim();
+  if (!UUID_RE.test(userId) || !UUID_RE.test(robotId)) {
+    return res.status(400).json({ ok: false, error: 'Geçersiz kullanıcı veya robot ID' });
+  }
+  try {
+    await pool.query(
+      `UPDATE robots SET owner_user_id = NULL WHERE id = $2 AND owner_user_id = $1`,
+      [userId, robotId]
+    );
+    await pool.query(
+      `UPDATE users
+       SET default_robot_id = (
+         SELECT id FROM robots WHERE owner_user_id = $1 ORDER BY COALESCE(paired_at, first_online_at, created_at) ASC LIMIT 1
+       )
+       WHERE id = $1 AND default_robot_id = $2`,
+      [userId, robotId]
+    );
+    return res.json({ ok: true });
   } catch (err) {
     return res.status(500).json({ ok: false, error: err.message });
   }

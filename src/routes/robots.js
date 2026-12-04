@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const pool = require('../db/pool');
+const { extractClientIp, associateRobotWithClientIp } = require('../services/telemetry');
 
 // ─────────────────────────────────────────────
 // GET /api/robots — List all robots
@@ -70,6 +71,9 @@ router.post('/', async (req, res) => {
     }
 
     const { rows } = await pool.query(query, params);
+    if (rows[0]?.id) {
+      await associateRobotWithClientIp(rows[0].id, extractClientIp(req));
+    }
     res.status(201).json({ success: true, data: rows[0] });
   } catch (err) {
     console.error('POST /robots error:', err.message);
