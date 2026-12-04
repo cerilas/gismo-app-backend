@@ -2,18 +2,11 @@ const express = require('express');
 const crypto  = require('crypto');
 const pool    = require('../db/pool');
 const { extractClientIp, recordPassiveAppActivity } = require('../services/telemetry');
+const { normalizeTurkishPhone, sendNetgsmSms } = require('../services/sms');
 
 const router = express.Router();
 
 const JWT_SECRET = process.env.JWT_SECRET || 'gismo_cerilas_jwt_secret_2026';
-
-// Default Cerilas Netgsm SMS settings (fallback if sms_settings table is empty)
-const DEFAULT_SMS_SETTINGS = {
-  netgsm_usercode: process.env.NETGSM_USERCODE || '8503044989',
-  netgsm_password: process.env.NETGSM_PASSWORD || 'Dnz.24232423',
-  netgsm_header:   process.env.NETGSM_HEADER   || 'CERILAS AS',
-  is_active:       true,
-};
 
 // ─────────────────────────────────────────────
 // Helpers: Password Hashing, JWT, Phone Normalization
@@ -92,25 +85,7 @@ function verifyToken(token) {
   }
 }
 
-/**
- * Normalize Turkish mobile number to 10 digits starting with '5' (e.g. "5321234567").
- * Returns null if not a valid 10-digit Turkish mobile number.
- */
-function normalizeTurkishPhone(rawPhone) {
-  if (!rawPhone || typeof rawPhone !== 'string') return null;
-  let digits = rawPhone.replace(/\D/g, '');
-  if (digits.startsWith('0090') && digits.length === 14) {
-    digits = digits.slice(4);
-  } else if (digits.startsWith('90') && digits.length === 12) {
-    digits = digits.slice(2);
-  } else if (digits.startsWith('0') && digits.length === 11) {
-    digits = digits.slice(1);
-  }
-  if (digits.length === 10 && digits.startsWith('5')) {
-    return digits;
-  }
-  return null;
-}
+// normalizeTurkishPhone imported from ../services/sms
 
 function formatUser(row) {
   if (!row) return null;
@@ -242,92 +217,10 @@ function requireUserAuth(req, res, next) {
   next();
 }
 
-// ─────────────────────────────────────────────
-// Cerilas Netgsm SMS Sender
-// ─────────────────────────────────────────────
-
-async function getSmsSettings() {
-  try {
-    const res = await pool.query('SELECT * FROM sms_settings LIMIT 1');
-    if (res.rows.length > 0) {
-      return res.rows[0];
-    }
-  } catch (err) {
-    console.warn('[SMS] sms_settings table read warning:', err.message);
-  }
-  return DEFAULT_SMS_SETTINGS;
-}
-
+// Shared SMS sender imported from ../services/sms
 async function sendCerilasOtpSms(digits10, code) {
-  const settings = await getSmsSettings();
-  if (!settings.is_active || !settings.netgsm_usercode || !settings.netgsm_password) {
-    return { smsSent: false, error: 'SMS ayarları aktif değil.' };
-  }
-
-  const authString = Buffer.from(
-    `${settings.netgsm_usercode}:${settings.netgsm_password}`
-  ).toString('base64');
   const message = `Milo dogrulama kodunuz: ${code}. Guvenliginiz icin bu kodu kimseyle paylasmayin.`;
-
-  // 1) Try Netgsm OTP endpoint (same as cerilas.com & tools-app)
-  try {
-    const otpPayload = {
-      msgheader: settings.netgsm_header || 'CERILAS AS',
-      msg: message,
-      no: digits10,
-    };
-
-    const otpRes = await fetch('https://api.netgsm.com.tr/sms/rest/v2/otp', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Basic ${authString}`,
-      },
-      body: JSON.stringify(otpPayload),
-    });
-
-    const otpData = await otpRes.json().catch(() => ({}));
-    console.log('[Cerilas SMS OTP] Response:', otpData);
-
-    if (otpData && otpData.code === '00') {
-      return { smsSent: true, providerResponse: otpData };
-    }
-
-    // 2) Fallback to Netgsm REST v2 /send endpoint if /otp returns non-00
-    const sendPayload = {
-      msgheader: settings.netgsm_header || 'CERILAS AS',
-      messages: [{ msg: message, no: digits10 }],
-      encoding: 'TR',
-      iysfilter: '0',
-    };
-
-    const sendRes = await fetch('https://api.netgsm.com.tr/sms/rest/v2/send', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Basic ${authString}`,
-      },
-      body: JSON.stringify(sendPayload),
-    });
-
-    const sendData = await sendRes.json().catch(() => ({}));
-    console.log('[Cerilas SMS Send Fallback] Response:', sendData);
-
-    if (sendData && sendData.code === '00') {
-      return { smsSent: true, providerResponse: sendData };
-    }
-
-    return {
-      smsSent: false,
-      error:
-        otpData.description ||
-        sendData.description ||
-        `SMS gönderim hatası (${otpData.code || sendData.code || 'unknown'})`,
-    };
-  } catch (err) {
-    console.error('[Cerilas SMS Error]:', err.message);
-    return { smsSent: false, error: err.message };
-  }
+  return sendNetgsmSms(digits10, message, { preferOtp: true });
 }
 
 // ─────────────────────────────────────────────

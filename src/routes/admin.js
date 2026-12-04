@@ -1,5 +1,6 @@
 const express = require('express');
 const pool = require('../db/pool');
+const { sendNetgsmSms } = require('../services/sms');
 
 const router = express.Router();
 const UUID_RE = /^[0-9a-fA-F-]{36}$/;
@@ -595,6 +596,20 @@ router.delete('/issues/:issueId', async (req, res) => {
   } catch (err) {
     return res.status(500).json({ ok: false, error: err.message });
   }
+});
+
+// POST /api/admin/notify-sms — Internal SMS dispatch via Cerilas NetGSM settings
+router.post('/notify-sms', async (req, res) => {
+  const phone = String(req.body?.phone || '').trim();
+  const message = String(req.body?.message || '').trim();
+  if (!phone || !message) {
+    return res.status(400).json({ ok: false, error: 'phone ve message alanları gereklidir.' });
+  }
+  const result = await sendNetgsmSms(phone, message, { preferOtp: false });
+  if (!result.smsSent) {
+    return res.status(502).json({ ok: false, ...result });
+  }
+  return res.json({ ok: true, ...result });
 });
 
 module.exports = router;
