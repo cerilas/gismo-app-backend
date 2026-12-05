@@ -10,10 +10,10 @@ function registerUserActivityListener(fn) {
   }
 }
 
-function verifyBearerUserId(req) {
-  const header = req?.headers?.authorization || '';
-  if (!header.startsWith('Bearer ')) return null;
-  const token = header.slice(7).trim();
+function verifyJwtUserId(rawToken) {
+  if (!rawToken || typeof rawToken !== 'string') return null;
+  const token = rawToken.startsWith('Bearer ') ? rawToken.slice(7).trim() : rawToken.trim();
+  if (!token) return null;
   const parts = token.split('.');
   if (parts.length !== 3) return null;
   try {
@@ -34,6 +34,12 @@ function verifyBearerUserId(req) {
   } catch {
     return null;
   }
+}
+
+function verifyBearerUserId(req) {
+  const header = req?.headers?.authorization || '';
+  if (!header.startsWith('Bearer ')) return null;
+  return verifyJwtUserId(header);
 }
 
 function normalizeIp(raw) {
@@ -78,8 +84,11 @@ async function resolveUserIdByIp(clientIp) {
 }
 
 async function resolveUserIdFromRequest(req) {
-  const jwtUserId = verifyBearerUserId(req);
-  if (jwtUserId) return jwtUserId;
+  const header = req?.headers?.authorization || '';
+  if (header.startsWith('Bearer ')) {
+    // Explicit Bearer header present: trust only verified JWT, never fall back to shared IP
+    return verifyBearerUserId(req);
+  }
   return resolveUserIdByIp(extractClientIp(req));
 }
 
@@ -253,14 +262,59 @@ async function recordPassiveAppCloseByIp(clientIp, durationSec) {
   }
 }
 
+async function recordPassiveAppCloseForUser(userId, durationSec) {
+  if (!userId) return;
+  const safeDuration = Math.max(1, Math.min(24 * 3600, Math.round(Number(durationSec) || 1)));
+  try {
+    const userRes = await pool.query(
+      'SELECT id, active_session_start FROM users WHERE id = $1 LIMIT 1',
+      [userId]
+    );
+    if (!userRes.rows.length) return;
+    const user = userRes.rows[0];
+    let computedSec = safeDuration;
+    if (user.active_session_start) {
+      const startMs = new Date(user.active_session_start).getTime();
+      if (Number.isFinite(startMs)) {
+        const diffSec = Math.round((Date.now() - startMs) / 1000);
+        if (diffSec >= 1 && diffSec <= 24 * 3600) {
+          computedSec = Math.max(diffSec, safeDuration);
+        }
+      }
+    }
+    await pool.query(
+      `UPDATE users
+       SET last_app_close_at = NOW(), last_app_duration_sec = $2, active_session_start = NULL
+       WHERE id = $1`,
+      [user.id, computedSec]
+    );
+    await pool.query(
+      `UPDATE user_app_sessions
+       SET ended_at = NOW(), duration_sec = $2
+       WHERE id = (
+         SELECT id FROM user_app_sessions
+         WHERE user_id = $1 AND ended_at IS NULL
+         ORDER BY started_at DESC
+         LIMIT 1
+       )`,
+      [user.id, computedSec]
+    );
+  } catch (err) {
+    console.warn('[Telemetry] passive user close update skipped:', err.message);
+  }
+}
+
 module.exports = {
   normalizeIp,
   extractClientIp,
+  verifyJwtUserId,
+  verifyBearerUserId,
   registerUserActivityListener,
   resolveUserIdByIp,
   resolveUserIdFromRequest,
   recordPassiveAppActivity,
   recordPassiveAppCloseByIp,
+  recordPassiveAppCloseForUser,
   ensureDefaultRobotForUser,
   associateRobotWithClientIp,
 };

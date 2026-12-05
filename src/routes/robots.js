@@ -3,10 +3,15 @@ const router = express.Router();
 const pool = require('../db/pool');
 const {
   extractClientIp,
+  verifyBearerUserId,
   resolveUserIdFromRequest,
-  ensureDefaultRobotForUser,
-  associateRobotWithClientIp,
 } = require('../services/telemetry');
+const {
+  fetchRobotsForUser,
+  registerRobot,
+  deleteRobot,
+  isRobotOnline,
+} = require('../ws/hub');
 
 // ─────────────────────────────────────────────
 // GET /api/robots — List robots owned by current user
@@ -17,14 +22,8 @@ router.get('/', async (req, res) => {
     if (!userId) {
       return res.json({ success: true, data: [] });
     }
-    const { rows } = await pool.query(
-      `SELECT id, name, last_ip, is_online, battery_percent, battery_voltage, last_seen, created_at
-       FROM robots
-       WHERE owner_user_id = $1
-       ORDER BY created_at DESC`,
-      [userId]
-    );
-    res.json({ success: true, data: rows });
+    const robots = await fetchRobotsForUser(userId);
+    res.json({ success: true, data: robots });
   } catch (err) {
     console.error('GET /robots error:', err.message);
     res.status(500).json({ error: 'Database error', message: err.message });
@@ -50,6 +49,7 @@ router.get('/:id', async (req, res) => {
       return res.status(404).json({ error: 'Not found', message: 'Robot not found' });
     }
     const { owner_user_id, ...publicRow } = row;
+    publicRow.is_online = isRobotOnline(publicRow.id) || Boolean(publicRow.is_online);
     res.json({ success: true, data: publicRow });
   } catch (err) {
     console.error('GET /robots/:id error:', err.message);
@@ -59,10 +59,10 @@ router.get('/:id', async (req, res) => {
 
 // ─────────────────────────────────────────────
 // POST /api/robots — Register a new robot
-// Body: { name: string, id?: string (UUID) }
+// Body: { name: string, id?: string (UUID), reclaim_physical?: boolean }
 // ─────────────────────────────────────────────
 router.post('/', async (req, res) => {
-  const { name, id } = req.body;
+  const { name, id, reclaim_physical } = req.body || {};
 
   if (!name || typeof name !== 'string' || name.trim().length === 0) {
     return res.status(400).json({ error: 'Validation error', message: 'name is required' });
@@ -70,46 +70,18 @@ router.post('/', async (req, res) => {
 
   try {
     const userId = await resolveUserIdFromRequest(req);
-    const normalizedId = id ? String(id).trim().toLowerCase() : null;
-
-    if (normalizedId) {
-      const existing = await pool.query('SELECT owner_user_id FROM robots WHERE id = $1 LIMIT 1', [normalizedId]);
-      if (existing.rows[0]?.owner_user_id && existing.rows[0].owner_user_id !== userId) {
-        return res.status(403).json({ error: 'Forbidden', message: 'Robot belongs to another user' });
-      }
-    }
-
-    let query, params;
-    const pairedAt = userId ? new Date() : null;
-
-    if (normalizedId) {
-      // Client provides its own UUID (iOS generates it)
-      query = `
-        INSERT INTO robots (id, name, owner_user_id, paired_at)
-        VALUES ($1::uuid, $2::text, $3::uuid, $4::timestamptz)
-        ON CONFLICT (id) DO UPDATE SET
-          name = EXCLUDED.name,
-          owner_user_id = COALESCE(robots.owner_user_id, EXCLUDED.owner_user_id),
-          paired_at = COALESCE(robots.paired_at, EXCLUDED.paired_at)
-        RETURNING *`;
-      params = [normalizedId, name.trim(), userId, pairedAt];
-    } else {
-      query = `
-        INSERT INTO robots (name, owner_user_id, paired_at)
-        VALUES ($1::text, $2::uuid, $3::timestamptz)
-        RETURNING *`;
-      params = [name.trim(), userId, pairedAt];
-    }
-
-    const { rows } = await pool.query(query, params);
-    if (rows[0]?.owner_user_id) {
-      await ensureDefaultRobotForUser(rows[0].owner_user_id, rows[0].id);
-    } else if (rows[0]?.id) {
-      await associateRobotWithClientIp(rows[0].id, extractClientIp(req));
-    }
-    res.status(201).json({ success: true, data: rows[0] });
+    const explicitAuth = Boolean((req.headers.authorization || '').startsWith('Bearer '));
+    const verifiedJwtUserId = verifyBearerUserId(req);
+    const robot = await registerRobot(name, id || null, extractClientIp(req), userId, {
+      allowPhysicalReclaim: Boolean(reclaim_physical && verifiedJwtUserId),
+      explicitAuth,
+    });
+    res.status(201).json({ success: true, data: robot });
   } catch (err) {
     console.error('POST /robots error:', err.message);
+    if (err.message === 'Unauthorized robot access') {
+      return res.status(403).json({ error: 'Forbidden', message: 'Robot belongs to another user' });
+    }
     res.status(500).json({ error: 'Database error', message: err.message });
   }
 });
@@ -179,21 +151,16 @@ router.put('/:id/ap_mode', async (req, res) => {
 router.delete('/:id', async (req, res) => {
   try {
     const userId = await resolveUserIdFromRequest(req);
-    const existing = await pool.query(
-      'SELECT id, owner_user_id FROM robots WHERE id = $1',
-      [req.params.id]
-    );
-    if (existing.rows.length === 0) {
-      return res.status(404).json({ error: 'Not found', message: 'Robot not found' });
-    }
-    const ownerUserId = existing.rows[0].owner_user_id;
-    if (ownerUserId && ownerUserId !== userId) {
-      return res.status(403).json({ error: 'Forbidden', message: 'Robot belongs to another user' });
-    }
-    await pool.query('DELETE FROM robots WHERE id = $1', [req.params.id]);
+    await deleteRobot(req.params.id, userId);
     res.json({ success: true, message: 'Robot deleted' });
   } catch (err) {
     console.error('DELETE /robots/:id error:', err.message);
+    if (err.message === 'Robot not found') {
+      return res.status(404).json({ error: 'Not found', message: 'Robot not found' });
+    }
+    if (err.message === 'Unauthorized robot access') {
+      return res.status(403).json({ error: 'Forbidden', message: 'Robot belongs to another user' });
+    }
     res.status(500).json({ error: 'Database error', message: err.message });
   }
 });

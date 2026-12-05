@@ -87,13 +87,34 @@ function verifyToken(token) {
 
 // normalizeTurkishPhone imported from ../services/sms
 
-function formatUser(row) {
+async function formatUser(row) {
   if (!row) return null;
   const fullName =
     (row.full_name || '').trim() ||
     (row.email ? row.email.split('@')[0] : 'Robot Kullanıcısı');
   const rawGoogleId = row.google_id || null;
   const isRealGoogle = Boolean(rawGoogleId && !String(rawGoogleId).startsWith('apple:'));
+
+  let ownedRobotCount = 0;
+  let primaryRobotName = '';
+  try {
+    const robotsRes = await pool.query(
+      `SELECT id, name
+       FROM robots
+       WHERE owner_user_id = $1
+       ORDER BY
+         CASE WHEN id = $2 THEN 0 ELSE 1 END,
+         COALESCE(paired_at, first_online_at, created_at) ASC`,
+      [row.id, row.default_robot_id || null]
+    );
+    ownedRobotCount = robotsRes.rows.length;
+    if (robotsRes.rows[0]?.name) {
+      primaryRobotName = String(robotsRes.rows[0].name).trim();
+    }
+  } catch {
+    // Non-fatal if robots table is still migrating
+  }
+
   return {
     id: row.id,
     full_name: fullName,
@@ -106,6 +127,9 @@ function formatUser(row) {
     is_google_connected: isRealGoogle,
     avatar_url: row.avatar_url || '',
     auth_provider: row.auth_provider || 'phone_email',
+    custom_api_key: row.custom_api_key || '',
+    owned_robot_count: ownedRobotCount,
+    primary_robot_name: primaryRobotName,
     created_at: row.created_at,
     last_login_at: row.last_login_at,
   };
@@ -128,7 +152,7 @@ async function mergeUserAccounts(userA, userB) {
   try {
     await client.query('BEGIN');
 
-    // Move permanent memories and OTP history to target user
+    // Move permanent memories, OTP history, paired robots, and telemetry/CRM records to target user
     await client.query(
       'UPDATE user_memories SET user_id = $1 WHERE user_id = $2',
       [target.id, source.id]
@@ -137,6 +161,22 @@ async function mergeUserAccounts(userA, userB) {
       'UPDATE phone_verification_codes SET user_id = $1 WHERE user_id = $2',
       [target.id, source.id]
     );
+    await client.query(
+      'UPDATE robots SET owner_user_id = $1 WHERE owner_user_id = $2',
+      [target.id, source.id]
+    );
+    await client.query(
+      'UPDATE user_app_sessions SET user_id = $1 WHERE user_id = $2',
+      [target.id, source.id]
+    ).catch(() => {});
+    await client.query(
+      'UPDATE admin_user_notes SET user_id = $1 WHERE user_id = $2',
+      [target.id, source.id]
+    ).catch(() => {});
+    await client.query(
+      'UPDATE admin_user_issues SET user_id = $1 WHERE user_id = $2',
+      [target.id, source.id]
+    ).catch(() => {});
 
     const mergedFullName =
       (target.full_name && !target.full_name.includes('Kullanıcısı') ? target.full_name : null) ||
@@ -161,6 +201,8 @@ async function mergeUserAccounts(userA, userB) {
       null;
     const mergedAvatar = target.avatar_url || source.avatar_url || null;
     const mergedPhoneVerified = Boolean(target.phone_verified || source.phone_verified);
+    const mergedCustomApiKey = target.custom_api_key || source.custom_api_key || null;
+    const mergedDefaultRobotId = target.default_robot_id || source.default_robot_id || null;
 
     // Delete source row first so UNIQUE constraints (email, phone, google_id, apple_id) don't conflict
     await client.query('DELETE FROM users WHERE id = $1', [source.id]);
@@ -175,6 +217,8 @@ async function mergeUserAccounts(userA, userB) {
         apple_id = $6,
         avatar_url = $7,
         phone_verified = $8,
+        custom_api_key = COALESCE($10, custom_api_key),
+        default_robot_id = COALESCE($11, default_robot_id),
         last_login_at = NOW()
        WHERE id = $9
        RETURNING *`,
@@ -188,10 +232,16 @@ async function mergeUserAccounts(userA, userB) {
         mergedAvatar,
         mergedPhoneVerified,
         target.id,
+        mergedCustomApiKey,
+        mergedDefaultRobotId,
       ]
     );
 
     await client.query('COMMIT');
+    try {
+      const { evictCachedRobotOwnersForUser } = require('../ws/hub');
+      evictCachedRobotOwnersForUser(source.id);
+    } catch {}
     console.log(`[Auth Merge] Merged user ${source.id} into ${target.id} (${mergedEmail})`);
     return updated.rows[0];
   } catch (err) {
@@ -485,7 +535,7 @@ router.post('/register', async (req, res) => {
     return res.status(201).json({
       success: true,
       token,
-      user: formatUser(savedUser),
+      user: await formatUser(savedUser),
     });
   } catch (err) {
     console.error('[Auth] register error:', err);
@@ -574,7 +624,7 @@ router.post('/login', async (req, res) => {
     return res.json({
       success: true,
       token,
-      user: formatUser(updatedUser),
+      user: await formatUser(updatedUser),
     });
   } catch (err) {
     console.error('[Auth] login error:', err);
@@ -639,7 +689,7 @@ router.post('/login-otp', async (req, res) => {
     return res.json({
       success: true,
       token,
-      user: formatUser(user),
+      user: await formatUser(user),
     });
   } catch (err) {
     console.error('[Auth] login-otp error:', err);
@@ -766,7 +816,7 @@ router.post('/google', async (req, res) => {
     return res.json({
       success: true,
       token,
-      user: formatUser(user),
+      user: await formatUser(user),
     });
   } catch (err) {
     console.error('[Auth] google auth error:', err);
@@ -884,7 +934,7 @@ router.post('/apple', async (req, res) => {
     return res.json({
       success: true,
       token,
-      user: formatUser(user),
+      user: await formatUser(user),
     });
   } catch (err) {
     console.error('[Auth] apple auth error:', err);
@@ -913,7 +963,7 @@ router.get('/me', requireUserAuth, async (req, res) => {
     recordPassiveAppActivity(result.rows[0].id, extractClientIp(req));
     return res.json({
       authenticated: true,
-      user: formatUser(result.rows[0]),
+      user: await formatUser(result.rows[0]),
     });
   } catch (err) {
     console.error('[Auth] me error:', err);
@@ -927,6 +977,14 @@ router.get('/me', requireUserAuth, async (req, res) => {
 // ─────────────────────────────────────────────
 router.delete('/account', requireUserAuth, async (req, res) => {
   try {
+    await pool.query(
+      'UPDATE robots SET owner_user_id = NULL, paired_at = NULL WHERE owner_user_id = $1',
+      [req.user.id]
+    );
+    try {
+      const { evictCachedRobotOwnersForUser } = require('../ws/hub');
+      evictCachedRobotOwnersForUser(req.user.id);
+    } catch {}
     await pool.query('DELETE FROM users WHERE id = $1', [req.user.id]);
     return res.json({ success: true, message: 'Hesabınız silindi.' });
   } catch (err) {
