@@ -137,15 +137,40 @@ function touchRobot(robotId) {
   robotLastSeenAt.set(normalizedRobotId, Date.now());
 }
 
-async function fetchRobotsForUser(userId) {
-  if (!userId) return [];
-  const { rows } = await pool.query(
-    `SELECT id, name, last_ip, is_online, battery_percent, battery_voltage, last_seen, created_at, owner_user_id
-     FROM robots
-     WHERE owner_user_id = $1
-     ORDER BY created_at DESC`,
-    [userId]
-  );
+async function fetchRobotsForUser(userId, legacySessionRobotIds = []) {
+  const validSessionIds = Array.isArray(legacySessionRobotIds)
+    ? legacySessionRobotIds.map(normalizeRobotId).filter(Boolean)
+    : [];
+
+  if (userId && validSessionIds.length > 0) {
+    await pool.query(
+      `UPDATE robots
+       SET owner_user_id = $1::uuid, paired_at = COALESCE(paired_at, NOW())
+       WHERE id = ANY($2::uuid[]) AND owner_user_id IS NULL`,
+      [userId, validSessionIds]
+    ).catch(() => {});
+  }
+
+  if (!userId && validSessionIds.length === 0) {
+    return [];
+  }
+
+  const { rows } = userId
+    ? await pool.query(
+        `SELECT id, name, last_ip, is_online, battery_percent, battery_voltage, last_seen, created_at, owner_user_id
+         FROM robots
+         WHERE owner_user_id = $1::uuid
+         ORDER BY created_at DESC`,
+        [userId]
+      )
+    : await pool.query(
+        `SELECT id, name, last_ip, is_online, battery_percent, battery_voltage, last_seen, created_at, owner_user_id
+         FROM robots
+         WHERE id = ANY($1::uuid[])
+         ORDER BY created_at DESC`,
+        [validSessionIds]
+      );
+
   rows.forEach((r) => setCachedRobotOwner(r.id, r.owner_user_id));
   return rows.map(normalizeRobot);
 }
@@ -164,9 +189,22 @@ async function fetchRobotWithOwner(robotId) {
 }
 
 async function broadcastRobot(robotId) {
-  const result = await fetchRobotWithOwner(robotId);
-  if (!result || !result.ownerUserId) return;
-  broadcastToRobotOwner(result.ownerUserId, { type: 'robot_update', robot: result.robot });
+  const normalizedRobotId = normalizeRobotId(robotId);
+  const result = await fetchRobotWithOwner(normalizedRobotId);
+  if (!result) return;
+  const payload = { type: 'robot_update', robot: result.robot };
+  if (result.ownerUserId) {
+    broadcastToRobotOwner(result.ownerUserId, payload);
+  }
+  for (const client of appClients) {
+    if (!client.authExplicit && client.sessionRegisteredRobotIds?.has(normalizedRobotId)) {
+      if (result.ownerUserId && !client.userId) {
+        client.userId = result.ownerUserId;
+      } else if (!result.ownerUserId) {
+        safeSend(client, payload);
+      }
+    }
+  }
 }
 
 async function markRobotOnline(robotId, isOnline, lastIp = null, batteryPercent = null, batteryVoltage = null) {
@@ -218,18 +256,32 @@ async function markRobotOnline(robotId, isOnline, lastIp = null, batteryPercent 
   );
 
   if (rows[0]) {
+    const normalizedRow = normalizeRobot(rows[0]);
     setCachedRobotOwner(rows[0].id, rows[0].owner_user_id);
     if (rows[0].owner_user_id) {
       ensureDefaultRobotForUser(rows[0].owner_user_id, rows[0].id);
-      broadcastToRobotOwner(rows[0].owner_user_id, { type: 'robot_update', robot: normalizeRobot(rows[0]) });
+      for (const client of appClients) {
+        if (!client.authExplicit && client.sessionRegisteredRobotIds?.has(normalizedRobotId) && !client.userId) {
+          client.userId = rows[0].owner_user_id;
+        }
+      }
+      broadcastToRobotOwner(rows[0].owner_user_id, { type: 'robot_update', robot: normalizedRow });
+    } else {
+      for (const client of appClients) {
+        if (!client.authExplicit && client.sessionRegisteredRobotIds?.has(normalizedRobotId)) {
+          safeSend(client, { type: 'robot_update', robot: normalizedRow });
+        }
+      }
     }
   }
 }
 
-async function sendCommand(robotId, command, durationMs = null, clientUserId = null) {
+async function sendCommand(robotId, command, durationMs = null, clientUserId = null, legacySessionRobotIds = null) {
   const normalizedRobotId = normalizeRobotId(robotId);
   const knownOwnerId = robotOwners.get(normalizedRobotId);
-  if (knownOwnerId && knownOwnerId !== clientUserId) {
+  const isSessionCreator = legacySessionRobotIds && typeof legacySessionRobotIds.has === 'function'
+    && legacySessionRobotIds.has(normalizedRobotId);
+  if (knownOwnerId && knownOwnerId !== clientUserId && !isSessionCreator) {
     throw new Error('Unauthorized robot access');
   }
   const rawStr = String(command || '').trim().toUpperCase();
@@ -486,15 +538,26 @@ function attachWebSocketServer(server) {
   const wss = new WebSocketServer({ server, path: '/ws' });
   registerUserActivityListener(async ({ userId, cleanIp }) => {
     if (!userId || !cleanIp) return;
+    const now = Date.now();
     const targets = [];
     for (const client of appClients) {
-      if (client.clientIp === cleanIp && !client.userId && !client.authExplicit && !client.authVerified) {
+      if (client.clientIp !== cleanIp || client.authExplicit || client.authVerified) {
+        continue;
+      }
+      const isFreshLegacyConnect = now - (client.connectedAt || 0) < 15000;
+      if (!client.userId || (client.userId !== userId && isFreshLegacyConnect)) {
         client.userId = userId;
         targets.push(client);
       }
     }
     if (!targets.length) return;
-    const owned = await fetchRobotsForUser(userId).catch(() => []);
+    const allSessionRobotIds = [];
+    for (const client of targets) {
+      if (client.sessionRegisteredRobotIds?.size) {
+        allSessionRobotIds.push(...client.sessionRegisteredRobotIds);
+      }
+    }
+    const owned = await fetchRobotsForUser(userId, allSessionRobotIds).catch(() => []);
     for (const client of targets) {
       for (const robot of owned) {
         safeSend(client, { type: 'robot_upserted', robot });
@@ -576,7 +639,9 @@ function attachWebSocketServer(server) {
       });
     } else {
       const connectedAt = Date.now();
+      ws.connectedAt = connectedAt;
       ws.clientIp = wsClientIp;
+      ws.sessionRegisteredRobotIds = new Set();
       const rawAuthHeader = req.headers.authorization || '';
       const rawQueryToken = url.searchParams.get('token') || '';
       const hasExplicitAuth = rawAuthHeader.startsWith('Bearer ') || rawQueryToken.length > 0;
@@ -641,7 +706,19 @@ function attachWebSocketServer(server) {
         }
         case 'list_robots': {
           const clientUserId = await resolveClientUserId(ws, message);
-          const robots = await fetchRobotsForUser(clientUserId);
+          const sessionIds = !ws.authExplicit && ws.sessionRegisteredRobotIds?.size
+            ? [...ws.sessionRegisteredRobotIds]
+            : [];
+          const robots = await fetchRobotsForUser(clientUserId, sessionIds);
+          if (!clientUserId && !ws.authExplicit && sessionIds.length > 0) {
+            for (const rid of sessionIds) {
+              const owner = robotOwners.get(rid);
+              if (owner) {
+                ws.userId = owner;
+                break;
+              }
+            }
+          }
           safeSend(ws, { type: 'robots', request_id: message.request_id, robots });
           break;
         }
@@ -651,6 +728,9 @@ function attachWebSocketServer(server) {
             allowPhysicalReclaim: Boolean(message.reclaim_physical && ws.authVerified && clientUserId),
             explicitAuth: Boolean(ws.authExplicit),
           });
+          if (!ws.authExplicit && robot?.id) {
+            ws.sessionRegisteredRobotIds.add(normalizeRobotId(robot.id));
+          }
           safeSend(ws, { type: 'robot_registered', request_id: message.request_id, robot });
           break;
         }
@@ -658,13 +738,20 @@ function attachWebSocketServer(server) {
           const clientUserId = await resolveClientUserId(ws, message);
           const deletedRobotId = normalizeRobotId(message.robot_id);
           await deleteRobot(deletedRobotId, clientUserId);
+          ws.sessionRegisteredRobotIds?.delete(deletedRobotId);
           safeSend(ws, { type: 'robot_deleted_ack', request_id: message.request_id, robot_id: deletedRobotId });
           break;
         }
         case 'command': {
           const clientUserId = ws.userId || (await resolveClientUserId(ws, message));
           console.log(`Command request from app: robot=${message.robot_id} command=${message.command} duration_ms=${message.duration_ms ?? 'none'}`);
-          const command = await sendCommand(message.robot_id, message.command, message.duration_ms, clientUserId);
+          const command = await sendCommand(
+            message.robot_id,
+            message.command,
+            message.duration_ms,
+            clientUserId,
+            !ws.authExplicit ? ws.sessionRegisteredRobotIds : null
+          );
           if (!ws.authExplicit && wsClientIp) {
             associateRobotWithClientIp(message.robot_id, wsClientIp);
           }
